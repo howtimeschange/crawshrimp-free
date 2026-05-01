@@ -7,7 +7,7 @@ from core import api_server
 
 class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_run_task_background_marks_early_crash_as_error_and_clears_control(self):
-        jid = "temu::tax_free_return_confirm"
+        jid = "temu::page_snapshot"
         original_status = dict(api_server._run_status)
         original_logs = dict(api_server._run_logs)
         original_controls = dict(api_server._run_controls)
@@ -26,7 +26,7 @@ class ApiTaskLifecycleTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await api_server._run_task_background(
                     "temu",
-                    "tax_free_return_confirm",
+                    "page_snapshot",
                     {},
                     {},
                     run_control,

@@ -65,6 +65,18 @@ class ExcelImportTests(unittest.TestCase):
         self.assertEqual(result["rows"][0]["SPU"], "123")
         self.assertEqual(result["rows"][0]["流量情况/支付件数"], "3")
 
+    def test_rows_raw_to_table_ignores_trailing_blank_header_cells(self):
+        table = _rows_raw_to_table([
+            ["站点", "店铺", "活动类型", None, None],
+            ["越南", "demo-shop-a.vn", "店铺活动", None, None],
+            ["泰国", "demo-shop-b.th", "关注活动", None, None],
+        ])
+
+        self.assertEqual(table["headers"], ["站点", "店铺", "活动类型", "列4", "列5"])
+        self.assertEqual(table["rows"][0]["站点"], "越南")
+        self.assertEqual(table["rows"][0]["店铺"], "demo-shop-a.vn")
+        self.assertEqual(table["rows"][1]["活动类型"], "关注活动")
+
 
 if __name__ == "__main__":
     unittest.main()

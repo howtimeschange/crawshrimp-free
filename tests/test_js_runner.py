@@ -1,5 +1,7 @@
 import asyncio
 import json
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -8,6 +10,15 @@ from unittest.mock import patch
 
 from core.js_runner import JSRunner
 from core.models import JSResult
+
+
+def _extract_window_assignment(expression: str, key: str):
+    prefix = f"window.{key} = "
+    for line in expression.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped.split("=", 1)[1].strip().rstrip(";")
+    return None
 
 
 class SharedCarryRunner(JSRunner):
@@ -28,16 +39,12 @@ class SharedCarryRunner(JSRunner):
         return None
 
     async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
-        page = None
-        phase = None
-        shared = None
-        for line in expression.splitlines():
-            if line.startswith("window.__CRAWSHRIMP_PAGE__ = "):
-                page = int(line.split("=", 1)[1].strip().rstrip(";"))
-            elif line.startswith("window.__CRAWSHRIMP_PHASE__ = "):
-                phase = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
-            elif line.startswith("window.__CRAWSHRIMP_SHARED__ = "):
-                shared = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
+        page_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PAGE__")
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        shared_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_SHARED__")
+        page = int(page_raw) if page_raw is not None else None
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+        shared = json.loads(shared_raw) if shared_raw is not None else None
 
         self.calls.append({
             "page": page,
@@ -73,6 +80,142 @@ class SharedCarryRunner(JSRunner):
         )
 
 
+class SharedResetRunner(JSRunner):
+    def __init__(self):
+        super().__init__("ws://example.invalid")
+        self.calls = []
+
+    async def _persist_run_params(self, run_token: str, params_json: str) -> None:
+        return None
+
+    async def _clear_run_params(self, run_token: str) -> None:
+        return None
+
+    async def _refresh_ws_url(self) -> None:
+        return None
+
+    async def _reload_current_page(self) -> None:
+        return None
+
+    async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
+        page_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PAGE__")
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        shared_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_SHARED__")
+        page = int(page_raw) if page_raw is not None else None
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+        shared = json.loads(shared_raw) if shared_raw is not None else None
+
+        self.calls.append({
+            "page": page,
+            "phase": phase,
+            "shared": shared,
+        })
+
+        if page == 1 and phase == "main":
+            return JSResult(
+                success=True,
+                data=[],
+                meta={
+                    "action": "next_phase",
+                    "next_phase": "prepare_row",
+                    "sleep_ms": 0,
+                    "shared": {
+                        "couponName": "KEEP-ME",
+                        "couponCode": "ABCDE",
+                    },
+                },
+            )
+
+        if page == 1 and phase == "prepare_row":
+            return JSResult(
+                success=True,
+                data=[{"page": 1, "phase": phase}],
+                meta={
+                    "action": "complete",
+                    "has_more": True,
+                    "shared": {},
+                },
+            )
+
+        return JSResult(
+            success=True,
+            data=[{"page": page, "phase": phase}],
+            meta={
+                "action": "complete",
+                "has_more": False,
+                "shared": shared or {},
+            },
+        )
+
+
+class LongPaginationRunner(JSRunner):
+    def __init__(self, total_pages: int):
+        super().__init__("ws://example.invalid")
+        self.total_pages = total_pages
+        self.calls = []
+
+    async def _persist_run_params(self, run_token: str, params_json: str) -> None:
+        return None
+
+    async def _clear_run_params(self, run_token: str) -> None:
+        return None
+
+    async def _refresh_ws_url(self) -> None:
+        return None
+
+    async def _reload_current_page(self) -> None:
+        return None
+
+    async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
+        page_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PAGE__")
+        page = int(page_raw) if page_raw is not None else None
+
+        self.calls.append(page)
+        has_more = bool(page and page < self.total_pages)
+        return JSResult(
+            success=True,
+            data=[{"page": page}],
+            meta={
+                "action": "complete",
+                "has_more": has_more,
+                "shared": {},
+            },
+        )
+
+
+class EndlessPaginationRunner(JSRunner):
+    def __init__(self):
+        super().__init__("ws://example.invalid")
+        self.calls = []
+
+    async def _persist_run_params(self, run_token: str, params_json: str) -> None:
+        return None
+
+    async def _clear_run_params(self, run_token: str) -> None:
+        return None
+
+    async def _refresh_ws_url(self) -> None:
+        return None
+
+    async def _reload_current_page(self) -> None:
+        return None
+
+    async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
+        page_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PAGE__")
+        page = int(page_raw) if page_raw is not None else None
+
+        self.calls.append(page)
+        return JSResult(
+            success=True,
+            data=[{"page": page}],
+            meta={
+                "action": "complete",
+                "has_more": True,
+                "shared": {},
+            },
+        )
+
+
 class RuntimeActionRunner(JSRunner):
     def __init__(self, artifact_dir: str):
         super().__init__("ws://example.invalid", artifact_dir=artifact_dir)
@@ -93,16 +236,12 @@ class RuntimeActionRunner(JSRunner):
         return None
 
     async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
-        page = None
-        phase = None
-        shared = None
-        for line in expression.splitlines():
-            if line.startswith("window.__CRAWSHRIMP_PAGE__ = "):
-                page = int(line.split("=", 1)[1].strip().rstrip(";"))
-            elif line.startswith("window.__CRAWSHRIMP_PHASE__ = "):
-                phase = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
-            elif line.startswith("window.__CRAWSHRIMP_SHARED__ = "):
-                shared = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
+        page_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PAGE__")
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        shared_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_SHARED__")
+        page = int(page_raw) if page_raw is not None else None
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+        shared = json.loads(shared_raw) if shared_raw is not None else None
 
         self.calls.append({
             "page": page,
@@ -164,10 +303,11 @@ class RuntimeActionRunner(JSRunner):
             }],
         }
 
-    async def download_urls(self, items, strict: bool = False):
+    async def download_urls(self, items, strict: bool = False, **kwargs):
         self.download_payloads.append({
             "items": items,
             "strict": strict,
+            "kwargs": kwargs,
         })
         path = self.artifact_dir / "demo.xlsx"
         path.write_text("ok", encoding="utf-8")
@@ -184,6 +324,59 @@ class RuntimeActionRunner(JSRunner):
                 "url": "https://example.com/demo.xlsx",
             }],
         }
+
+
+class ParamReinjectRunner(JSRunner):
+    def __init__(self):
+        super().__init__("ws://example.invalid")
+        self.calls = []
+
+    async def _persist_run_params(self, run_token: str, params_json: str) -> None:
+        return None
+
+    async def _clear_run_params(self, run_token: str, params_json: str = "") -> None:
+        return None
+
+    async def _refresh_ws_url(self) -> None:
+        return None
+
+    async def _reload_current_page(self) -> None:
+        return None
+
+    async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
+        has_embedded_param_payload = "REGULAR_VN_001" in expression
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+
+        self.calls.append({
+            "phase": phase,
+            "has_embedded_param_payload": has_embedded_param_payload,
+        })
+
+        if len(self.calls) == 1:
+            return JSResult(
+                success=True,
+                data=[],
+                meta={
+                    "action": "next_phase",
+                    "next_phase": "ensure_site_home",
+                    "sleep_ms": 0,
+                    "shared": {},
+                },
+            )
+
+        if not has_embedded_param_payload:
+            return JSResult(success=False, error="second phase missing embedded param payload")
+
+        return JSResult(
+            success=True,
+            data=[{"ok": True}],
+            meta={
+                "action": "complete",
+                "has_more": False,
+                "shared": {},
+            },
+        )
 
 
 class RuntimeUrlCaptureRunner(JSRunner):
@@ -205,13 +398,10 @@ class RuntimeUrlCaptureRunner(JSRunner):
         return None
 
     async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
-        phase = None
-        shared = None
-        for line in expression.splitlines():
-            if line.startswith("window.__CRAWSHRIMP_PHASE__ = "):
-                phase = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
-            elif line.startswith("window.__CRAWSHRIMP_SHARED__ = "):
-                shared = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        shared_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_SHARED__")
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+        shared = json.loads(shared_raw) if shared_raw is not None else None
 
         self.calls.append({
             "phase": phase,
@@ -276,13 +466,10 @@ class RuntimeClickDownloadRunner(JSRunner):
         return None
 
     async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
-        phase = None
-        shared = None
-        for line in expression.splitlines():
-            if line.startswith("window.__CRAWSHRIMP_PHASE__ = "):
-                phase = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
-            elif line.startswith("window.__CRAWSHRIMP_SHARED__ = "):
-                shared = json.loads(line.split("=", 1)[1].strip().rstrip(";"))
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        shared_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_SHARED__")
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+        shared = json.loads(shared_raw) if shared_raw is not None else None
 
         self.calls.append({
             "phase": phase,
@@ -335,6 +522,78 @@ class RuntimeClickDownloadRunner(JSRunner):
                 "filename": path.name,
                 "path": saved_path,
                 "url": "https://example.com/FundDetail-demo.xlsx",
+            }],
+        }
+
+
+class RuntimeFileChooserRunner(JSRunner):
+    def __init__(self):
+        super().__init__("ws://example.invalid")
+        self.calls = []
+        self.file_chooser_payloads = []
+
+    async def _persist_run_params(self, run_token: str, params_json: str) -> None:
+        return None
+
+    async def _clear_run_params(self, run_token: str) -> None:
+        return None
+
+    async def _refresh_ws_url(self) -> None:
+        return None
+
+    async def _reload_current_page(self) -> None:
+        return None
+
+    async def evaluate_with_reconnect(self, expression: str, allow_navigation_retry: bool = False) -> JSResult:
+        phase_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_PHASE__")
+        shared_raw = _extract_window_assignment(expression, "__CRAWSHRIMP_SHARED__")
+        phase = json.loads(phase_raw) if phase_raw is not None else None
+        shared = json.loads(shared_raw) if shared_raw is not None else None
+
+        self.calls.append({
+            "phase": phase,
+            "shared": shared,
+        })
+
+        if phase == "main":
+            return JSResult(
+                success=True,
+                data=[],
+                meta={
+                    "action": "file_chooser_upload",
+                    "items": [{
+                        "label": "Gemini upload",
+                        "clicks": [{"x": 12, "y": 34}, {"x": 56, "y": 78}],
+                        "files": ["/tmp/demo.png"],
+                    }],
+                    "shared_key": "chooser_uploads",
+                    "next_phase": "after_upload",
+                    "shared": shared or {},
+                },
+            )
+
+        return JSResult(
+            success=True,
+            data=[shared or {}],
+            meta={
+                "action": "complete",
+                "has_more": False,
+                "shared": shared or {},
+            },
+        )
+
+    async def upload_via_file_chooser(self, items, strict: bool = False):
+        self.file_chooser_payloads.append({
+            "items": items,
+            "strict": strict,
+        })
+        return {
+            "ok": True,
+            "items": [{
+                "success": True,
+                "label": "Gemini upload",
+                "fileCount": 1,
+                "backendNodeId": 5958,
             }],
         }
 
@@ -410,6 +669,57 @@ class JSRunnerTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_run_script_file_supports_long_pagination_sequences(self):
+        runner = LongPaginationRunner(total_pages=117)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = Path(tmpdir) / "noop.js"
+            script_path.write_text("({ success: true, data: [], meta: { has_more: false } })", encoding="utf-8")
+            data = await runner.run_script_file(script_path, params={})
+
+        self.assertEqual(len(data), 117)
+        self.assertEqual(data[0]["page"], 1)
+        self.assertEqual(data[-1]["page"], 117)
+        self.assertEqual(runner.calls[0], 1)
+        self.assertEqual(runner.calls[-1], 117)
+
+    async def test_run_script_file_raises_when_pagination_exceeds_limit(self):
+        runner = EndlessPaginationRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = Path(tmpdir) / "noop.js"
+            script_path.write_text("({ success: true, data: [], meta: { has_more: false } })", encoding="utf-8")
+            with patch("core.js_runner.MAX_PAGES", 3):
+                with self.assertRaisesRegex(RuntimeError, "分页超过上限"):
+                    await runner.run_script_file(script_path, params={})
+
+        self.assertEqual(runner.calls, [1, 2, 3])
+
+    async def test_run_script_file_allows_empty_shared_to_clear_page_state(self):
+        runner = SharedResetRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = Path(tmpdir) / "noop.js"
+            script_path.write_text("({ success: true, data: [], meta: { has_more: false } })", encoding="utf-8")
+            data = await runner.run_script_file(script_path, params={})
+
+        self.assertEqual(
+            data,
+            [
+                {"page": 1, "phase": "prepare_row"},
+                {"page": 2, "phase": "main"},
+            ],
+        )
+        self.assertEqual(runner.calls[0]["shared"], {})
+        self.assertEqual(
+            runner.calls[1]["shared"],
+            {
+                "couponName": "KEEP-ME",
+                "couponCode": "ABCDE",
+            },
+        )
+        self.assertEqual(runner.calls[2]["shared"], {})
+
     async def test_run_script_file_handles_runtime_capture_and_download_actions(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             runner = RuntimeActionRunner(tmpdir)
@@ -427,6 +737,83 @@ class JSRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("downloads", runner.calls[2]["shared"])
         self.assertEqual(len(runner.runtime_output_files), 1)
         self.assertEqual(Path(runner.runtime_output_files[0]).name, "demo.xlsx")
+
+    async def test_run_script_file_reinjects_params_on_followup_phases(self):
+        runner = ParamReinjectRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = Path(tmpdir) / "noop.js"
+            script_path.write_text("({ success: true, data: [], meta: { has_more: false } })", encoding="utf-8")
+            data = await runner.run_script_file(
+                script_path,
+                params={"input_file": {"rows": [{"唯一键": "REGULAR_VN_001"}]}},
+            )
+
+        self.assertEqual(data, [{"ok": True}])
+        self.assertEqual([call["phase"] for call in runner.calls], ["main", "ensure_site_home"])
+        self.assertTrue(runner.calls[0]["has_embedded_param_payload"])
+        self.assertTrue(runner.calls[1]["has_embedded_param_payload"])
+
+    def test_build_phase_preamble_can_run_twice_in_same_node_context(self):
+        if shutil.which("node") is None:
+            self.skipTest("node not installed")
+
+        runner = JSRunner("ws://example.invalid")
+        params_json = json.dumps(
+            {"input_file": {"rows": [{"唯一键": "REGULAR_VN_001"}]}},
+            ensure_ascii=False,
+        )
+        preamble = runner._build_phase_preamble(1, "main", "run-token", {}, params_json)
+        script = (
+            "globalThis.window = {\n"
+            "  sessionStorage: {\n"
+            "    _store: new Map(),\n"
+            "    setItem(key, value) { this._store.set(String(key), String(value)); },\n"
+            "    getItem(key) { return this._store.has(String(key)) ? this._store.get(String(key)) : null; },\n"
+            "  },\n"
+            "  name: '',\n"
+            "};\n"
+            f"{preamble}"
+            f"{preamble}"
+            "(() => ({ success: true, data: [], meta: { has_more: false } }))();\n"
+        )
+
+        result = subprocess.run(
+            ["node", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    async def test_evaluate_surfaces_browser_exception_details(self):
+        runner = JSRunner("ws://example.invalid")
+        fake_ws = FakeCDPWebSocket([
+            {
+                "id": 1,
+                "result": {
+                    "result": {
+                        "type": "object",
+                        "subtype": "error",
+                        "className": "SyntaxError",
+                        "description": "SyntaxError: Unexpected token 'catch'",
+                    },
+                    "exceptionDetails": {
+                        "text": "Uncaught",
+                        "exception": {
+                            "description": "SyntaxError: Unexpected token 'catch'",
+                        },
+                    },
+                },
+            },
+        ])
+
+        with patch("core.js_runner.websockets.connect", return_value=fake_ws):
+            result = await runner.evaluate("broken()")
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.error, "SyntaxError: Unexpected token 'catch'")
 
     async def test_run_script_file_handles_runtime_url_capture_action(self):
         runner = RuntimeUrlCaptureRunner()
@@ -528,6 +915,23 @@ class JSRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(runner.runtime_output_files), 1)
         self.assertEqual(Path(runner.runtime_output_files[0]).name, "clicked.xlsx")
 
+    async def test_run_script_file_handles_runtime_file_chooser_upload_action(self):
+        runner = RuntimeFileChooserRunner()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = Path(tmpdir) / "noop.js"
+            script_path.write_text("({ success: true, data: [], meta: { has_more: false } })", encoding="utf-8")
+            data = await runner.run_script_file(script_path, params={})
+
+        self.assertEqual(len(data), 1)
+        self.assertEqual(len(runner.file_chooser_payloads), 1)
+        self.assertEqual(runner.file_chooser_payloads[0]["items"][0]["label"], "Gemini upload")
+        self.assertIn("chooser_uploads", runner.calls[1]["shared"])
+        self.assertEqual(
+            runner.calls[1]["shared"]["chooser_uploads"]["items"][0]["backendNodeId"],
+            5958,
+        )
+
     def test_find_new_downloaded_file_detects_default_downloads_fallback(self):
         runner = JSRunner("ws://example.invalid")
 
@@ -580,6 +984,55 @@ class JSRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["items"][0]["matchedBy"], "fallback_any_xlsx")
             self.assertTrue(Path(result["items"][0]["path"]).exists())
             self.assertEqual(Path(result["items"][0]["path"]).name, "eu.xlsx")
+
+    async def test_upload_via_file_chooser_sets_files_after_native_chooser_event(self):
+        runner = JSRunner("ws://example.invalid")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample = Path(tmpdir) / "demo.png"
+            sample.write_bytes(b"png")
+            fake_ws = FakeCDPWebSocket([
+                {"id": 1, "result": {}},
+                {"id": 2, "result": {}},
+                {"id": 3, "result": {}},
+                {"id": 4, "result": {}},
+                {"id": 5, "result": {}},
+                {"id": 6, "result": {}},
+                {"id": 7, "result": {}},
+                {"method": "Page.fileChooserOpened", "params": {"mode": "selectMultiple", "backendNodeId": 5958}},
+                {"id": 8, "result": {}},
+                {"id": 9, "result": {}},
+                {"id": 10, "result": {}},
+            ])
+
+            with patch("core.js_runner.websockets.connect", return_value=fake_ws):
+                result = await runner.upload_via_file_chooser([{
+                    "label": "Gemini upload",
+                    "clicks": [{"x": 12, "y": 34}],
+                    "files": [str(sample)],
+                    "settle_ms": 0,
+                }], strict=True)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["items"]), 1)
+        self.assertTrue(result["items"][0]["success"])
+        self.assertEqual(result["items"][0]["backendNodeId"], 5958)
+        self.assertEqual(result["items"][0]["mode"], "selectMultiple")
+        self.assertEqual(
+            [item["method"] for item in fake_ws.sent],
+            [
+                "Page.enable",
+                "DOM.enable",
+                "Runtime.enable",
+                "Page.bringToFront",
+                "Page.setInterceptFileChooserDialog",
+                "Input.dispatchMouseEvent",
+                "Input.dispatchMouseEvent",
+                "Input.dispatchMouseEvent",
+                "DOM.setFileInputFiles",
+                "Page.setInterceptFileChooserDialog",
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -10,15 +10,16 @@ Bundling notes (for electron-builder / python-build-standalone):
 """
 import asyncio
 import base64
+import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,6 +32,10 @@ from core import data_sink
 from core import notifier
 from core import scheduler as sched_module
 from core.cdp_bridge import get_bridge, reset_bridge
+from core.browser_session import open_browser_session
+from core.dev_harness import run_harness_capture, run_harness_eval, run_harness_snapshot
+from core.dev_harness_models import DevHarnessCaptureRequest, DevHarnessEvalRequest, DevHarnessSnapshotRequest
+from core.knowledge_service import ensure_knowledge_index, rebuild_knowledge_index, search_knowledge
 from core.probe_models import ProbeRequest
 from core.probe_service import read_probe_bundle, read_probe_bundle_full, run_probe_request
 
@@ -71,314 +76,7 @@ async def _evaluate_filename_context(runner, expression: str) -> dict:
 
 
 async def _build_export_filename_context(adapter_id: str, task_id: str, run_params: dict, runner) -> dict:
-    if adapter_id != 'temu':
-        return {}
-
-    backend_context_js = r"""
-(() => {
-  const textOf = el => (el?.textContent || '').replace(/\s+/g, ' ').trim()
-  const root = document.querySelector('[class*="userInfo"], [class*="seller-name"], [class*="account-info_userInfo"]')
-  const blacklist = new Set(['服务市场', '履约中心', '学习', '运营对接', '规则中心', '消息', '客服', '反馈', '99+', '首页', '数据中心', '商品数据', 'TEMU Agent Center', 'Beta', 'Seller Central'])
-  const seen = new Set()
-  const candidates = []
-  const push = text => {
-    const clean = String(text || '').replace(/\s+/g, ' ').trim()
-    if (!clean || seen.has(clean)) return
-    seen.add(clean)
-    candidates.push(clean)
-  }
-  if (root) {
-    push(textOf(root.querySelector('[class*="elli_outerWrapper"], [class*="seller-name"], [class*="shopName"], [class*="userName"]')))
-    for (const el of root.querySelectorAll('*')) {
-      const text = textOf(el)
-      if (!text || text.length > 80) continue
-      if ([...el.children].some(c => textOf(c) === text)) continue
-      push(text)
-    }
-  }
-  for (const el of document.querySelectorAll(
-    '[class*="elli_outerWrapper"], [class*="mallInfo"], [class*="accountInfo"], [class*="account-info_mallInfo"], [class*="account-info_accountInfo"]'
-  )) {
-    const text = textOf(el)
-    if (!text || text.length > 80) continue
-    push(text)
-  }
-  const shopName =
-    candidates.find(text => /shop/i.test(text)) ||
-    candidates.find(text => /[A-Za-z]/.test(text) && !blacklist.has(text)) ||
-    candidates.find(text => !blacklist.has(text)) ||
-    ''
-  const rowContainsLabel = (row, label) => {
-    if (!row || !label) return false
-    if (textOf(row).includes(label)) return true
-    return [...row.querySelectorAll('div, label, span, td, th, button, a')]
-      .some(node => textOf(node).includes(label))
-  }
-  const timeRow = [...document.querySelectorAll('[class*="index-module__row___"]')].find(row => {
-    const label = textOf(row.querySelector('[class*="index-module__row_label___"]'))
-    if (label === '时间区间') return true
-    if (label === '时间' && row.querySelector('input[data-testid="beast-core-rangePicker-htmlInput"]')) return true
-    return false
-  }) || null
-  const reviewTimeRow = [...document.querySelectorAll('[class*="flat-field_item__"]')]
-    .find(row => rowContainsLabel(row, '评价时间')) || null
-  const timeScope = textOf(timeRow?.querySelector('input[data-testid="beast-core-select-htmlInput"]'))
-  const dateRange = textOf(timeRow?.querySelector('input[data-testid="beast-core-rangePicker-htmlInput"], input[class*="RPR_input_"]'))
-  const reviewActive = [...(reviewTimeRow?.querySelectorAll('[class*="flat-field_capsule__"]') || [])]
-    .find(el => String(el.className || '').includes('flat-field_active__')) || null
-  const reviewTimeScope = textOf(reviewActive)
-  const reviewInput = reviewTimeRow?.querySelector('input[data-testid="beast-core-rangePicker-htmlInput"], input[class*="RPR_input_"]') || null
-  const reviewDateRange = String(reviewInput?.value || '').trim() || (/^\d{4}-\d{2}-\d{2}\s*~\s*\d{4}-\d{2}-\d{2}$/.test(reviewTimeScope) ? reviewTimeScope : '')
-  const activeOuterSite = textOf(
-    [...document.querySelectorAll('a[class*="index-module__drItem___"]')]
-      .find(el => String(el.className || '').includes('index-module__active___')) || null
-  )
-  return {
-    success: true,
-    data: [{
-      shop_name: shopName,
-      time_scope: timeScope,
-      date_range: dateRange,
-      review_time_scope: reviewTimeScope,
-      review_date_range: reviewDateRange,
-      active_outer_site: activeOuterSite,
-    }],
-    meta: { has_more: false }
-  }
-})()
-"""
-
-    storefront_context_js = r"""
-(() => {
-  const textOf = el => (el?.textContent || '').replace(/\s+/g, ' ').trim()
-  const h1 = textOf(document.querySelector('h1'))
-  const title = String(document.title || '').replace(/\s*-\s*Great Offers.*$/i, '').trim()
-  return {
-    success: true,
-    data: [{ shop_name: h1 || title || '' }],
-    meta: { has_more: false }
-  }
-})()
-"""
-
-    page_ctx = {}
-    if task_id not in {'reviews', 'store_items'}:
-        page_ctx = await _evaluate_filename_context(runner, backend_context_js)
-    elif task_id in {'reviews', 'store_items'}:
-        page_ctx = await _evaluate_filename_context(runner, storefront_context_js)
-
-    shop_name = str(page_ctx.get('shop_name') or '').strip()
-    if not shop_name and task_id in {'reviews', 'store_items'}:
-        shop_url = str(run_params.get('shop_url') or '').strip()
-        if shop_url:
-            try:
-                parsed = urlparse(shop_url)
-                shop_name = parse_qs(parsed.query).get('mall_id', [''])[0].strip()
-            except Exception:
-                shop_name = ''
-
-    ctx = {'shop_name': shop_name or 'Temu店铺'}
-
-    def normalize_range_text(value: str) -> str:
-        return str(value or '').strip().replace(' ~ ', '~')
-
-    def normalize_temporal_value(value) -> str:
-        if isinstance(value, str):
-            return str(value or '').strip()
-        if not value or not isinstance(value, dict):
-            return ''
-        direct = str(value.get('value') or '').strip()
-        start = str(value.get('start') or '').strip()
-        end = str(value.get('end') or '').strip()
-        if direct:
-            return direct
-        if start and end:
-            return f"{start}~{end}"
-        return start or end
-
-    def resolve_relative_range(label: str, mapping: dict[str, int]) -> str:
-        label = str(label or '').strip()
-        if not label:
-            return ''
-        today = datetime.now().date()
-        if label == '今日':
-            return f"{today.isoformat()}~{today.isoformat()}"
-        if label == '昨日':
-            day = today - timedelta(days=1)
-            return f"{day.isoformat()}~{day.isoformat()}"
-        if label == '本周':
-            start_day = today - timedelta(days=today.weekday())
-            return f"{start_day.isoformat()}~{today.isoformat()}"
-        if label == '本月':
-            start_day = today.replace(day=1)
-            return f"{start_day.isoformat()}~{today.isoformat()}"
-        days = mapping.get(label)
-        if not days:
-            return ''
-        start_day = today - timedelta(days=days - 1)
-        return f"{start_day.isoformat()}~{today.isoformat()}"
-
-    def resolve_time_filename_context() -> dict:
-        candidates = [
-            {
-                'time_param': 'review_time_range',
-                'custom_param': 'custom_review_time_range',
-                'page_scope_key': 'review_time_scope',
-                'page_range_key': 'review_date_range',
-                'relative_map': {'近30天': 30, '近60天': 60, '近90天': 90},
-                'custom_scope_key': '',
-                'custom_scope_label': '自定义',
-            },
-            {
-                'time_param': 'time_range',
-                'custom_param': 'custom_range',
-                'page_scope_key': 'time_scope',
-                'page_range_key': 'date_range',
-                'relative_map': {'昨日': 1, '近7日': 7, '近30日': 30},
-                'custom_scope_key': '',
-                'custom_scope_label': '自定义',
-            },
-            {
-                'time_param': 'return_time_range',
-                'custom_param': 'custom_return_time_range',
-                'page_scope_key': 'time_scope',
-                'page_range_key': 'date_range',
-                'relative_map': {'今日': 0, '昨日': 1, '近7日': 7, '近30日': 30},
-                'custom_scope_key': 'return_time_field',
-                'custom_scope_label': '自定义',
-            },
-            {
-                'time_param': 'qc_time_range',
-                'custom_param': 'custom_qc_time_range',
-                'page_scope_key': 'time_scope',
-                'page_range_key': 'date_range',
-                'relative_map': {'今日': 0, '昨日': 1, '近7日': 7, '近30日': 30},
-                'custom_scope_key': '',
-                'custom_scope_label': '最新抽检时间',
-            },
-            {
-                'time_param': '',
-                'custom_param': 'custom_qc_time_range',
-                'page_scope_key': '',
-                'page_range_key': '',
-                'relative_map': {},
-                'custom_scope_key': '',
-                'custom_scope_label': '最新抽检时间',
-            },
-            {
-                'time_param': '',
-                'custom_param': 'custom_return_time_range',
-                'page_scope_key': '',
-                'page_range_key': '',
-                'relative_map': {},
-                'custom_scope_key': 'return_time_field',
-                'custom_scope_label': '自定义',
-            },
-            {
-                'time_param': 'list_time_range',
-                'custom_param': None,
-                'page_scope_key': '',
-                'page_range_key': '',
-                'relative_map': {'近7日': 7, '近30日': 30},
-                'custom_scope_key': '',
-                'custom_scope_label': '自定义',
-            },
-            {
-                'time_param': 'detail_time_range',
-                'custom_param': None,
-                'page_scope_key': '',
-                'page_range_key': '',
-                'relative_map': {'近7日': 7, '近30日': 30},
-                'custom_scope_key': '',
-                'custom_scope_label': '自定义',
-            },
-        ]
-
-        for spec in candidates:
-            time_param = spec['time_param']
-            custom_param = spec['custom_param']
-            if time_param not in run_params and custom_param not in run_params:
-                continue
-
-            time_range = str(run_params.get(time_param) or '').strip() if time_param else ''
-            custom_range = run_params.get(custom_param) or {}
-            start = str(custom_range.get('start') or '').strip()
-            end = str(custom_range.get('end') or '').strip()
-            page_time_scope = str(page_ctx.get(spec['page_scope_key']) or '').strip()
-            page_date_range = normalize_range_text(page_ctx.get(spec['page_range_key']) or '')
-            custom_scope = str(run_params.get(spec.get('custom_scope_key') or '') or '').strip()
-
-            if start and end:
-                return {
-                    'time_scope': custom_scope or page_time_scope or spec.get('custom_scope_label') or '自定义',
-                    'date_range': f"{start}~{end}",
-                }
-
-            if time_range == '自定义':
-                return {
-                    'time_scope': custom_scope or page_time_scope or spec.get('custom_scope_label') or '自定义',
-                    'date_range': f"{start}~{end}" if start and end else (page_date_range or '自定义'),
-                }
-            if time_range:
-                return {
-                    'time_scope': time_range,
-                    'date_range': page_date_range or resolve_relative_range(time_range, spec['relative_map']) or time_range,
-                }
-            return {
-                'time_scope': page_time_scope or '当前筛选',
-                'date_range': page_date_range or resolve_relative_range(page_time_scope, spec['relative_map']) or page_time_scope or '当前筛选',
-            }
-
-        date_range_specs = [
-            ('stat_date_range', '统计日期'),
-            ('stat_week', '按周'),
-            ('stat_month', '按月'),
-            ('bill_date_range', '对账日期'),
-        ]
-        for param_key, scope_label in date_range_specs:
-            if param_key not in run_params:
-                continue
-            value = normalize_temporal_value(run_params.get(param_key))
-            if not value:
-                continue
-            return {'time_scope': scope_label, 'date_range': normalize_range_text(value)}
-
-        return {}
-
-    ctx.update(resolve_time_filename_context())
-    ctx.setdefault('time_scope', '当前筛选')
-    ctx.setdefault('date_range', '当前筛选')
-
-    def normalize_list_scope(value, empty_label: str) -> str:
-        if not isinstance(value, list):
-            return empty_label
-        clean_values = [str(item).strip() for item in value if str(item).strip()]
-        return '+'.join(clean_values) if clean_values else empty_label
-
-    regions = run_params.get('regions') or []
-    ctx['region_scope'] = normalize_list_scope(regions, '全部地区')
-    ctx['site_scope'] = normalize_list_scope(run_params.get('outer_sites') or [], '全部站点')
-    ctx['detail_site_scope'] = normalize_list_scope(run_params.get('detail_sites') or [], '全部详情站点')
-    ctx['detail_grain_scope'] = normalize_list_scope(run_params.get('detail_grains') or [], '全部粒度')
-
-    stat_grain = str(run_params.get('stat_grain') or '').strip()
-    if stat_grain:
-        ctx['grain_scope'] = stat_grain
-    elif 'stat_grain' in run_params:
-        ctx['grain_scope'] = '当前粒度'
-    else:
-        ctx['grain_scope'] = '当前粒度'
-
-    goods_statuses = run_params.get('goods_statuses') or []
-    ctx['goods_status_scope'] = normalize_list_scope(goods_statuses, '全部状态')
-    qc_statuses = run_params.get('qc_statuses') or []
-    ctx['qc_status_scope'] = normalize_list_scope(qc_statuses, '全部结果')
-    if task_id == 'recommended_retail_price':
-        ctx['status_scope'] = '全部状态'
-    if task_id == 'quality_dashboard':
-        ctx['quality_tab_scope'] = '品质分析+品质优化'
-
-    return ctx
+    return {}
 
 
 def _url_matches_prefix(url: str, prefix: str) -> bool:
@@ -417,48 +115,8 @@ def _normalize_export_guard_value(value) -> str:
     return str(value or '').strip()
 
 
-def _dedupe_temu_goods_traffic_detail_rows(data_rows):
-    if not isinstance(data_rows, list):
-        return data_rows
-
-    deduped = []
-    seen = set()
-
-    for row in data_rows:
-        if not isinstance(row, dict):
-            deduped.append(row)
-            continue
-
-        if _normalize_export_guard_value(row.get('记录类型')) != '明细':
-            deduped.append(row)
-            continue
-
-        outer_site = _normalize_export_guard_value(row.get('外层站点'))
-        spu = _normalize_export_guard_value(row.get('SPU'))
-        detail_site = _normalize_export_guard_value(row.get('详情站点筛选'))
-        detail_grain = _normalize_export_guard_value(row.get('详情时间粒度'))
-        date = _normalize_export_guard_value(row.get('日期'))
-        site = _normalize_export_guard_value(row.get('站点'))
-
-        # 仅对明细行做最终去重保险，避免误伤异常行或上下文不完整的记录。
-        if not all([spu, detail_site, detail_grain, date, site]):
-            deduped.append(row)
-            continue
-
-        key = (outer_site, spu, detail_site, detail_grain, date, site)
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(row)
-
-    return deduped
-
-
 def _apply_final_export_guards(adapter_id: str, task_id: str, data_rows):
-    guarded = data_rows if isinstance(data_rows, list) else list(data_rows or [])
-    if adapter_id == 'temu' and task_id == 'goods_traffic_detail':
-        guarded = _dedupe_temu_goods_traffic_detail_rows(guarded)
-    return guarded
+    return data_rows if isinstance(data_rows, list) else list(data_rows or [])
 
 
 def _rows_raw_to_table(rows_raw, header_row: int = 1):
@@ -491,14 +149,19 @@ def _rows_raw_to_table(rows_raw, header_row: int = 1):
             return _dedupe_headers(primary), hi + 1
 
         secondary = _stringify_row(rows_raw[hi + 1])
-        has_primary_gaps = any(not str(cell).strip() for cell in primary)
-        has_secondary_labels = any(str(cell).strip() for cell in secondary)
-        if not (has_primary_gaps and has_secondary_labels):
+        width = max(len(primary), len(secondary))
+        # Only collapse when row 2 is clearly filling blanks from row 1.
+        # Trailing blank header cells in wide templates should not treat row 2 as another header row.
+        has_grouped_children = any(
+            not str(primary[index] if index < len(primary) else '').strip()
+            and str(secondary[index] if index < len(secondary) else '').strip()
+            for index in range(width)
+        )
+        if not has_grouped_children:
             return _dedupe_headers(primary), hi + 1
 
         merged_headers = []
         last_parent = ''
-        width = max(len(primary), len(secondary))
         for index in range(width):
             parent = str(primary[index] if index < len(primary) else '').strip()
             child = str(secondary[index] if index < len(secondary) else '').strip()
@@ -685,10 +348,33 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
         current_row_no = int(shared_state.get('current_row_no') or 0)
         batch_no = int(shared_state.get('batch_no') or 0)
         total_batches = int(shared_state.get('total_batches') or 0)
+        search_total_codes = int(shared_state.get('search_total_codes') or 0)
+        search_completed_codes = int(shared_state.get('search_completed_codes') or 0)
+        generation_total_jobs = int(shared_state.get('generation_total_jobs') or 0)
+        generation_completed_jobs = int(shared_state.get('generation_completed_jobs') or 0)
         buyer_id = str(shared_state.get('current_buyer_id') or '').strip()
         store = str(shared_state.get('current_store') or '').strip()
+        current_source_filename = str(shared_state.get('current_source_filename') or '').strip()
         phase_name = str((payload or {}).get('phase') or '').strip()
         records = int((payload or {}).get('records') or 0)
+        download_total = int(run_control.get('download_total') or 0) if run_control else int((payload or {}).get('download_total') or (payload or {}).get('download_item_total') or 0)
+        download_completed = int(run_control.get('download_completed') or 0) if run_control else int((payload or {}).get('download_completed') or 0)
+        download_success = int(run_control.get('download_success') or 0) if run_control else int((payload or {}).get('download_success') or 0)
+        download_failed = int(run_control.get('download_failed') or 0) if run_control else int((payload or {}).get('download_failed') or 0)
+        download_concurrency = int(run_control.get('download_concurrency') or 0) if run_control else int((payload or {}).get('download_concurrency') or 0)
+        download_retry_attempts = int(run_control.get('download_retry_attempts') or 0) if run_control else int((payload or {}).get('download_retry_attempts') or 0)
+        download_started = bool(run_control.get('download_started')) if run_control else bool(download_total > 0)
+        download_active = bool(run_control.get('download_active')) if run_control else bool((payload or {}).get('download_active'))
+        download_last_label = str((run_control.get('download_last_label') if run_control else (payload or {}).get('download_last_label')) or '').strip()
+        download_current_label = str((run_control.get('download_current_label') if run_control else (payload or {}).get('download_current_label')) or '').strip()
+        download_active_labels = run_control.get('download_active_labels') if run_control else (payload or {}).get('download_active_labels')
+        if not isinstance(download_active_labels, list):
+            download_active_labels = []
+        download_active_labels = [str(item or '').strip() for item in download_active_labels if str(item or '').strip()]
+        download_active_count = int(run_control.get('download_active_count') or 0) if run_control else int((payload or {}).get('download_active_count') or 0)
+        download_speed_bps = int(run_control.get('download_speed_bps') or 0) if run_control else int((payload or {}).get('download_speed_bps') or 0)
+        download_bytes_completed = int(run_control.get('download_bytes_completed') or 0) if run_control else int((payload or {}).get('download_bytes_completed') or 0)
+        download_total_bytes = int(run_control.get('download_total_bytes') or 0) if run_control else int((payload or {}).get('download_total_bytes') or 0)
 
         if run_control and total_rows:
             run_control['total_rows'] = total_rows
@@ -707,19 +393,93 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             "row_no": current_row_no,
             "batch_no": batch_no,
             "total_batches": total_batches,
+            "search_total_codes": search_total_codes,
+            "search_completed_codes": search_completed_codes,
+            "generation_total_jobs": generation_total_jobs,
+            "generation_completed_jobs": generation_completed_jobs,
             "buyer_id": buyer_id,
             "store": store,
+            "current_source_filename": current_source_filename,
             "phase": phase_name,
             "completed": records,
             "percent": percent,
             "progress_text": progress_text,
+            "download_total": download_total,
+            "download_completed": download_completed,
+            "download_success": download_success,
+            "download_failed": download_failed,
+            "download_concurrency": download_concurrency,
+            "download_retry_attempts": download_retry_attempts,
+            "download_started": download_started,
+            "download_active": download_active,
+            "download_last_label": download_last_label,
+            "download_current_label": download_current_label,
+            "download_active_labels": download_active_labels,
+            "download_active_count": download_active_count,
+            "download_speed_bps": download_speed_bps,
+            "download_bytes_completed": download_bytes_completed,
+            "download_total_bytes": download_total_bytes,
         }
 
     async def wait_for_control(payload: Optional[dict] = None):
         if not run_control:
             return
 
-        records = int((payload or {}).get('records') or 0)
+        payload = dict(payload or {})
+        kind = str(payload.get('kind') or '').strip()
+
+        if kind == 'before_download_urls':
+            download_total = int(payload.get('download_item_total') or 0)
+            run_control['download_total'] = download_total
+            run_control['download_completed'] = int(payload.get('download_completed') or 0)
+            run_control['download_success'] = int(payload.get('download_success') or 0)
+            run_control['download_failed'] = int(payload.get('download_failed') or 0)
+            run_control['download_concurrency'] = int(payload.get('download_concurrency') or 0)
+            run_control['download_retry_attempts'] = int(payload.get('download_retry_attempts') or 0)
+            run_control['download_started'] = download_total > 0
+            run_control['download_active'] = download_total > 0
+            run_control['download_last_label'] = ''
+            run_control['download_current_label'] = ''
+            run_control['download_active_labels'] = []
+            run_control['download_active_count'] = 0
+            run_control['download_speed_bps'] = 0
+            run_control['download_bytes_completed'] = int(payload.get('download_bytes_completed') or 0)
+            run_control['download_total_bytes'] = int(payload.get('download_total_bytes') or 0)
+        elif kind == 'download_urls_progress':
+            if 'download_total' in payload:
+                run_control['download_total'] = int(payload.get('download_total') or 0)
+            if 'download_completed' in payload:
+                run_control['download_completed'] = int(payload.get('download_completed') or 0)
+            if 'download_success' in payload:
+                run_control['download_success'] = int(payload.get('download_success') or 0)
+            if 'download_failed' in payload:
+                run_control['download_failed'] = int(payload.get('download_failed') or 0)
+            if 'download_active' in payload:
+                run_control['download_active'] = bool(payload.get('download_active'))
+            if 'download_last_label' in payload:
+                run_control['download_last_label'] = str(payload.get('download_last_label') or '').strip()
+            if 'download_current_label' in payload:
+                run_control['download_current_label'] = str(payload.get('download_current_label') or '').strip()
+            if 'download_active_labels' in payload:
+                labels = payload.get('download_active_labels') or []
+                run_control['download_active_labels'] = [str(item or '').strip() for item in labels if str(item or '').strip()] if isinstance(labels, list) else []
+            if 'download_active_count' in payload:
+                run_control['download_active_count'] = int(payload.get('download_active_count') or 0)
+            if 'download_speed_bps' in payload:
+                run_control['download_speed_bps'] = int(payload.get('download_speed_bps') or 0)
+            if 'download_bytes_completed' in payload:
+                run_control['download_bytes_completed'] = int(payload.get('download_bytes_completed') or 0)
+            if 'download_total_bytes' in payload:
+                run_control['download_total_bytes'] = int(payload.get('download_total_bytes') or 0)
+            run_control['download_started'] = bool(run_control.get('download_total') or run_control.get('download_completed'))
+        elif kind == 'before_phase' and str(payload.get('phase') or '').strip() == 'finalize_all':
+            run_control['download_active'] = False
+            run_control['download_current_label'] = ''
+            run_control['download_active_labels'] = []
+            run_control['download_active_count'] = 0
+            run_control['download_speed_bps'] = 0
+
+        records = int(payload.get('records') or 0)
         progress = build_progress(payload)
         base_status = {
             'run_id': run_id,
@@ -729,17 +489,37 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             'row_no': progress['row_no'],
             'batch_no': progress['batch_no'],
             'total_batches': progress['total_batches'],
+            'search_total_codes': progress['search_total_codes'],
+            'search_completed_codes': progress['search_completed_codes'],
+            'generation_total_jobs': progress['generation_total_jobs'],
+            'generation_completed_jobs': progress['generation_completed_jobs'],
             'buyer_id': progress['buyer_id'],
             'store': progress['store'],
+            'current_source_filename': progress['current_source_filename'],
             'phase': progress['phase'],
             'completed': progress['completed'],
             'percent': progress['percent'],
             'progress_text': progress['progress_text'],
+            'download_total': progress['download_total'],
+            'download_completed': progress['download_completed'],
+            'download_success': progress['download_success'],
+            'download_failed': progress['download_failed'],
+            'download_concurrency': progress['download_concurrency'],
+            'download_retry_attempts': progress['download_retry_attempts'],
+            'download_started': progress['download_started'],
+            'download_active': progress['download_active'],
+            'download_last_label': progress['download_last_label'],
+            'download_current_label': progress['download_current_label'],
+            'download_active_labels': progress['download_active_labels'],
+            'download_active_count': progress['download_active_count'],
+            'download_speed_bps': progress['download_speed_bps'],
+            'download_bytes_completed': progress['download_bytes_completed'],
+            'download_total_bytes': progress['download_total_bytes'],
         }
 
         # 通用批处理进度：只要行号前进，就打印一次，不绑定具体 adapter / phase。
         if (
-            (payload or {}).get('kind') == 'before_phase' and
+            payload.get('kind') == 'before_phase' and
             progress['current'] > 0 and
             progress['total'] > 0 and
             progress['current'] != int(run_control.get('last_progress_exec_no') or 0)
@@ -754,6 +534,28 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             suffix = f" · {' · '.join(extra_parts)}" if extra_parts else ""
             log(f"[progress] 第 {progress['current']}/{progress['total']} 条 · 已完成 {records} 条{suffix}")
             run_control['last_progress_exec_no'] = progress['current']
+
+        if (
+            payload.get('kind') == 'before_download_urls' and
+            progress['current'] > 0 and
+            progress['total'] > 0
+        ):
+            download_total = int(payload.get('download_item_total') or 0)
+            download_batch_total = int(payload.get('download_batch_total') or 0)
+            concurrency = int(payload.get('download_concurrency') or 0)
+            retry_attempts = int(payload.get('download_retry_attempts') or 0)
+            marker = f"{progress['current']}::{download_total}::{download_batch_total}::{concurrency}::{retry_attempts}"
+            if marker != str(run_control.get('last_download_marker') or ''):
+                target_text = f" · 目标 {progress['buyer_id']}" if progress['buyer_id'] else ""
+                count_text = (
+                    f" · 本批 {download_batch_total} 个文件 · 累计 {download_total} 个文件"
+                    if download_batch_total > 0 and download_total > download_batch_total
+                    else (f" · {download_total} 个文件" if download_total > 0 else "")
+                )
+                concurrency_text = f" · 并发 {concurrency}" if concurrency > 0 else ""
+                retry_text = f" · 重试 {retry_attempts} 次" if retry_attempts > 1 else ""
+                log(f"[download] 第 {progress['current']}/{progress['total']} 条{target_text}{count_text}{concurrency_text}{retry_text}，开始下载")
+                run_control['last_download_marker'] = marker
 
         if run_control.get('stop_requested'):
             raise RunAbortedError(str(run_control.get('stop_reason') or '任务已停止'))
@@ -827,17 +629,10 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
                         pv['sheets'] = resolved['sheets']
                     log(f"Successfully resolved {len(pv['rows'])} rows.")
 
-        is_shopee_marketing_adapter = target_entry_url.startswith('https://seller.shopee.cn/portal/marketing')
-
         tab = None
         if mode == 'current':
             all_tabs = [t for t in bridge.get_tabs() if t.get('type') == 'page']
-            preferred_prefixes = configured_match_prefixes or [
-                'https://seller.shopee.cn/portal/marketing',
-                'https://seller.shopee.cn/portal/marketing/vouchers/list',
-                'https://seller.shopee.cn/portal/marketing/vouchers/new',
-                'https://seller.shopee.cn/portal/marketing/follow-prize/new',
-            ] if is_shopee_marketing_adapter else configured_match_prefixes or [target_entry_url]
+            preferred_prefixes = configured_match_prefixes or [target_entry_url]
             if adapter_id == 'temu' and shop_url:
                 preferred_prefixes = list(dict.fromkeys([
                     *preferred_prefixes,
@@ -942,6 +737,9 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
                         log(f"Notification skipped (condition not met: {out.condition})")
             return files
 
+        def finalize_output_files(data_rows, runtime_files, exported_files):
+            return merge_output_file_refs(runtime_files, exported_files)
+
         # 可选登录检测：若 manifest 配置了 auth.check_script，则最多等 5 分钟
         if not task.skip_auth and m.auth and m.auth.check_script:
             adapter_dir = adapter_loader.get_adapter_dir(adapter_id)
@@ -1008,7 +806,8 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
             log(f"Final export guard removed {raw_count - deduped_count} duplicate rows before export")
 
         runtime_files = list(getattr(runner, 'runtime_output_files', []) or [])
-        output_files = merge_output_file_refs(runtime_files, await export_outputs(data))
+        exported_files = await export_outputs(data)
+        output_files = finalize_output_files(data, runtime_files, exported_files)
         data_sink.finish_run(run_id, len(data), output_files)
         _run_status[jid] = {'status': 'done', 'run_id': run_id, 'records': len(data)}
         log(f"[{adapter_id}/{task_id}] Done. {len(data)} records.")
@@ -1030,7 +829,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
         try:
             runtime_files = list(getattr(runner, 'runtime_output_files', []) or []) if runner else []
             exported = await export_outputs(data) if runner else []
-            output_files = merge_output_file_refs(runtime_files, exported)
+            output_files = finalize_output_files(data, runtime_files, exported) if runner else []
         except Exception as export_error:
             output_files = []
             log(f"[warn] 停止任务时导出部分结果失败: {export_error}")
@@ -1054,7 +853,7 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
         try:
             runtime_files = list(getattr(runner, 'runtime_output_files', []) or []) if runner else []
             exported = await export_outputs(data) if runner else []
-            output_files = merge_output_file_refs(runtime_files, exported)
+            output_files = finalize_output_files(data, runtime_files, exported) if runner else []
         except Exception as export_error:
             output_files = []
             log(f"[warn] 停止任务时导出部分结果失败: {export_error}")
@@ -1081,6 +880,9 @@ async def _execute_task(adapter_id: str, task_id: str, params: Optional[dict] = 
 async def lifespan(app: FastAPI):
     # Init DB
     data_sink.init_db()
+    orphaned_runs = data_sink.stop_orphaned_active_runs()
+    if orphaned_runs:
+        logger.warning("Marked %s orphaned active task run(s) as stopped after backend startup", orphaned_runs)
 
     # Install built-in adapters
     built_in = Path(__file__).parent.parent / "adapters"
@@ -1088,26 +890,36 @@ async def lifespan(app: FastAPI):
         for d in built_in.iterdir():
             if d.is_dir() and (d / "manifest.yaml").exists():
                 try:
-                    adapter_loader.install_from_dir(str(d))
+                    adapter_loader.install_from_dir(str(d), install_mode="copy", preserve_existing_link=True)
                 except Exception as e:
                     logger.warning(f"Built-in adapter failed {d.name}: {e}")
 
     adapter_loader.scan_all()
+    try:
+        ensure_knowledge_index()
+    except Exception:
+        logger.exception("knowledge index initialization failed; continuing without prebuilt index")
 
     # Register scheduled tasks
-    for item in adapter_loader.list_all():
-        if item['enabled']:
-            m = adapter_loader.get_adapter(item['id'])
-            if m:
-                sched_module.register_adapter(m, _execute_task)
+    try:
+        for item in adapter_loader.list_all():
+            if item['enabled']:
+                m = adapter_loader.get_adapter(item['id'])
+                if m:
+                    sched_module.register_adapter(m, _execute_task)
 
-    sched_module.start()
+        sched_module.start()
+    except Exception:
+        logger.exception("scheduler startup failed; continuing without scheduled jobs")
     logger.info("crawshrimp core started")
     yield
-    sched_module.shutdown()
+    try:
+        sched_module.shutdown()
+    except Exception:
+        logger.exception("scheduler shutdown failed")
 
 
-app = FastAPI(title="crawshrimp", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="crawshrimp", version="1.4.6", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
@@ -1138,20 +950,21 @@ def list_adapters():
 class InstallRequest(BaseModel):
     path: Optional[str] = None
     zip_base64: Optional[str] = None
+    install_mode: Optional[str] = None
 
 
 @app.post("/adapters/install")
 def install_adapter(req: InstallRequest):
     try:
         if req.path:
-            m = adapter_loader.install_from_dir(req.path)
+            m = adapter_loader.install_from_dir(req.path, install_mode=str(req.install_mode or "copy"))
         elif req.zip_base64:
             raw = base64.b64decode(req.zip_base64)
             with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as f:
                 f.write(raw)
                 tmp = f.name
             try:
-                m = adapter_loader.install_from_zip(tmp)
+                m = adapter_loader.install_from_zip(tmp, install_mode=str(req.install_mode or "copy"))
             finally:
                 os.unlink(tmp)
         else:
@@ -1159,7 +972,18 @@ def install_adapter(req: InstallRequest):
 
         # Register scheduler jobs for newly installed adapter
         sched_module.register_adapter(m, _execute_task)
-        return {"ok": True, "adapter": {"id": m.id, "name": m.name, "version": m.version}}
+        adapter_meta = adapter_loader.get_install_metadata(m.id)
+        return {
+            "ok": True,
+            "adapter": {
+                "id": m.id,
+                "name": m.name,
+                "version": m.version,
+                "install_mode": adapter_meta.get("install_mode", "copy"),
+                "source_path": adapter_meta.get("source_path", ""),
+                "runtime_path": adapter_meta.get("runtime_path", ""),
+            }
+        }
     except Exception as e:
         raise HTTPException(400, str(e))
 
@@ -1209,6 +1033,7 @@ def list_tasks():
                 "task_id": task.id,
                 "task_name": task.name,
                 "description": task.description,
+                "param_probe_script": task.param_probe_script,
                 "execution_ui_mode": task.execution_ui_mode,
                 "validation_only_label": task.validation_only_label,
                 "auto_precheck_note": task.auto_precheck_note,
@@ -1227,10 +1052,19 @@ class RunTaskRequest(BaseModel):
     current_tab_id: Optional[str] = None
 
 
+class ProbeTaskParamsRequest(BaseModel):
+    params: Optional[dict] = None
+    current_tab_id: Optional[str] = None
+
+
 @app.post("/probe/run")
 async def run_probe(req: ProbeRequest):
     try:
         result = await run_probe_request(req)
+        try:
+            rebuild_knowledge_index()
+        except Exception as knowledge_error:
+            logger.warning("probe 完成后重建知识索引失败: %s", knowledge_error)
         return result.model_dump()
     except ValueError as exc:
         raise HTTPException(404, str(exc))
@@ -1254,6 +1088,116 @@ def get_probe_bundle(probe_id: str):
         return result.model_dump()
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc))
+
+
+@app.post("/knowledge/rebuild")
+def rebuild_knowledge():
+    try:
+        return rebuild_knowledge_index()
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/knowledge/search")
+def get_knowledge(
+    q: str = "",
+    adapter_id: str = "",
+    task_id: str = "",
+    url: str = "",
+    limit: int = 8,
+):
+    try:
+        return search_knowledge(q, adapter_id=adapter_id, task_id=task_id, url=url, limit=limit)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/dev-harness/snapshot")
+async def dev_harness_snapshot(req: DevHarnessSnapshotRequest):
+    try:
+        return await run_harness_snapshot(req)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/dev-harness/eval")
+async def dev_harness_eval(req: DevHarnessEvalRequest):
+    try:
+        return await run_harness_eval(req)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/dev-harness/capture")
+async def dev_harness_capture(req: DevHarnessCaptureRequest):
+    try:
+        return await run_harness_capture(req)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/tasks/{adapter_id}/{task_id}/params/probe")
+async def probe_task_params(adapter_id: str, task_id: str, req: ProbeTaskParamsRequest):
+    adapter_loader.scan_all()
+    adapter = adapter_loader.get_adapter(adapter_id)
+    if not adapter:
+        raise HTTPException(404, f"Adapter not found: {adapter_id}")
+
+    task = next((item for item in adapter.tasks if item.id == task_id), None)
+    if not task:
+        raise HTTPException(404, f"Task not found: {task_id}")
+
+    probe_script = str(task.param_probe_script or "").strip()
+    if not probe_script:
+        raise HTTPException(404, f"Task does not declare param_probe_script: {adapter_id}/{task_id}")
+
+    adapter_dir = adapter_loader.get_adapter_dir(adapter_id)
+    if not adapter_dir:
+        raise HTTPException(404, f"Adapter directory not found: {adapter_id}")
+
+    script_path = Path(adapter_dir) / probe_script
+    if not script_path.exists() or not script_path.is_file():
+        raise HTTPException(404, f"Param probe script not found: {probe_script}")
+
+    run_params = dict(req.params or {})
+    current_tab_id = str(req.current_tab_id or "").strip()
+
+    try:
+        session = await open_browser_session(
+            adapter_id,
+            task_id,
+            mode=str(run_params.get("mode") or "current").strip().lower() or "current",
+            current_tab_id=current_tab_id,
+        )
+        prelude = (
+            f"window.__CRAWSHRIMP_PARAMS__ = {json.dumps(run_params, ensure_ascii=False)};\n"
+            f"window.__CRAWSHRIMP_PARAM_PROBE__ = true;\n"
+        )
+        result = await session.runner.evaluate_with_reconnect(
+            prelude + script_path.read_text(encoding="utf-8"),
+            allow_navigation_retry=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, str(exc))
+
+    if not result.success:
+        raise HTTPException(400, result.error or "task param probe failed")
+
+    return {
+        "ok": True,
+        "patches": result.data if isinstance(result.data, list) else [],
+        "meta": result.meta or {},
+    }
 
 
 async def _run_task_background(adapter_id: str, task_id: str, params: dict, runtime_options: dict, run_control: Optional[dict]):

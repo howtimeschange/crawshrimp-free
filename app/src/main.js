@@ -4,15 +4,20 @@
 delete process.env.ELECTRON_RUN_AS_NODE
 
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron')
+const { autoUpdater } = require('electron-updater')
 const path   = require('path')
 const fs     = require('fs')
-const net    = require('net')
 const http   = require('http')
-const { spawn, execSync } = require('child_process')
+const crypto = require('crypto')
+const { spawn, execSync, execFileSync } = require('child_process')
+const { createBackendController } = require('./backendController')
+const { createUpdateService } = require('./updateService')
 
 const API_PORT = parseInt(process.env.CRAWSHRIMP_PORT || '18765')
 const CDP_PORT = 9222
 const IS_DEV   = !app.isPackaged
+const BACKEND_STARTUP_ATTEMPTS = process.platform === 'win32' ? 60 : 20
+const BACKEND_LAUNCH_RETRIES = process.platform === 'win32' ? 2 : 0
 
 function normalizeUrlForMatch(raw) {
   try {
@@ -190,6 +195,159 @@ async function saveExistingFileAs(resolvedSrcPath) {
   return { ok: true, dest: res.filePath }
 }
 
+function findQuickLookPdfPreview(pdfPath, outputDir) {
+  const candidates = [
+    path.join(outputDir, `${path.basename(pdfPath)}.png`),
+    path.join(outputDir, `${path.basename(pdfPath, path.extname(pdfPath))}.png`),
+  ]
+  const stack = [outputDir]
+  while (stack.length) {
+    const dir = stack.pop()
+    for (const name of fs.readdirSync(dir)) {
+      const candidate = path.join(dir, name)
+      const stat = fs.statSync(candidate)
+      if (stat.isDirectory()) stack.push(candidate)
+      if (stat.isFile() && /\.(png|jpg|jpeg)$/i.test(name)) candidates.push(candidate)
+    }
+  }
+  return candidates.find(candidate => fs.existsSync(candidate) && fs.statSync(candidate).isFile()) || ''
+}
+
+function pdfPreviewPageFromImage(imagePath, page, width = 0, height = 0) {
+  const raw = fs.readFileSync(imagePath)
+  const ext = path.extname(imagePath).toLowerCase()
+  const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png'
+  return {
+    page,
+    preview_path: imagePath,
+    width,
+    height,
+    data_url: `data:${mime};base64,${raw.toString('base64')}`,
+  }
+}
+
+function renderPdfPreviewWithPyMuPDF(pdfPath, outputDir) {
+  const pythonBin = getPythonBin()
+  fs.mkdirSync(outputDir, { recursive: true })
+
+  const script = `
+import json
+import sys
+from pathlib import Path
+
+import fitz
+
+pdf_path = Path(sys.argv[1])
+output_dir = Path(sys.argv[2])
+output_dir.mkdir(parents=True, exist_ok=True)
+
+doc = fitz.open(str(pdf_path))
+pages = []
+try:
+    for index in range(doc.page_count):
+        page = doc.load_page(index)
+        rect = page.rect
+        long_edge = max(float(rect.width or 0), float(rect.height or 0), 1.0)
+        scale = max(3.0, min(8.0, 3600.0 / long_edge))
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+        target = output_dir / f"page-{index + 1}.png"
+        pixmap.save(str(target))
+        pages.append({
+            "page": index + 1,
+            "preview_path": str(target),
+            "width": pixmap.width,
+            "height": pixmap.height,
+        })
+finally:
+    doc.close()
+
+print(json.dumps({"pages": pages}, ensure_ascii=False))
+`.trim()
+
+  try {
+    const env = { ...process.env, PYTHONIOENCODING: 'utf-8' }
+    delete env.ELECTRON_RUN_AS_NODE
+    const stdout = execFileSync(pythonBin, ['-c', script, pdfPath, outputDir], {
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 60000,
+      maxBuffer: 1024 * 1024,
+    })
+    const parsed = JSON.parse(String(stdout || '').trim() || '{}')
+    const pages = Array.isArray(parsed.pages)
+      ? parsed.pages
+        .filter(page => page?.preview_path && fs.existsSync(page.preview_path))
+        .map(page => pdfPreviewPageFromImage(
+          page.preview_path,
+          Number(page.page) || 1,
+          Number(page.width) || 0,
+          Number(page.height) || 0,
+        ))
+      : []
+    if (!pages.length) return { ok: false, error: 'PyMuPDF 没有渲染出 PDF 页面。' }
+    return {
+      ok: true,
+      engine: 'pymupdf',
+      page_count: pages.length,
+      pages,
+      preview_path: pages[0].preview_path,
+      data_url: pages[0].data_url,
+    }
+  } catch (error) {
+    const stderr = String(error?.stderr || '').trim()
+    const detail = stderr || error.message || String(error)
+    return { ok: false, error: detail }
+  }
+}
+
+function renderPdfPreviewWithQuickLook(pdfPath) {
+  if (!fs.existsSync(pdfPath) || !fs.statSync(pdfPath).isFile()) {
+    return { ok: false, error: `PDF 文件不存在：${pdfPath}` }
+  }
+  if (path.extname(pdfPath).toLowerCase() !== '.pdf') {
+    return { ok: false, error: '请选择 PDF 文件进行预览框选。' }
+  }
+
+  const previewRoot = path.join(getCrawshrimpDataDir(), 'pdf-previews')
+  const digest = crypto.createHash('sha1').update(`${pdfPath}:${fs.statSync(pdfPath).mtimeMs}`).digest('hex').slice(0, 16)
+  const outputDir = path.join(previewRoot, digest)
+  fs.rmSync(outputDir, { recursive: true, force: true })
+  fs.mkdirSync(outputDir, { recursive: true })
+
+  const pymupdfResult = renderPdfPreviewWithPyMuPDF(pdfPath, path.join(outputDir, 'pages'))
+  if (pymupdfResult.ok) return pymupdfResult
+  if (process.platform !== 'darwin') {
+    return { ok: false, error: `PDF 预览图生成失败：PyMuPDF: ${pymupdfResult.error}` }
+  }
+
+  try {
+    const quickLookBin = fs.existsSync('/usr/bin/qlmanage') ? '/usr/bin/qlmanage' : 'qlmanage'
+    execFileSync(quickLookBin, ['-t', '-s', '1800', '-o', outputDir, pdfPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 45000,
+    })
+    const previewPath = findQuickLookPdfPreview(pdfPath, outputDir)
+    if (!previewPath) {
+      const produced = fs.readdirSync(outputDir).join(', ')
+      return { ok: false, error: `PDF 预览图生成失败：PyMuPDF: ${pymupdfResult.error}；Quick Look 没有输出图片。输出目录：${produced || '空'}` }
+    }
+    const page = pdfPreviewPageFromImage(previewPath, 1)
+    return {
+      ok: true,
+      engine: 'quicklook',
+      page_count: 1,
+      pages: [page],
+      preview_path: previewPath,
+      data_url: page.data_url,
+    }
+  } catch (error) {
+    const stderr = String(error?.stderr || '').trim()
+    const detail = stderr || error.message || String(error)
+    return { ok: false, error: `PDF 预览图生成失败：PyMuPDF: ${pymupdfResult.error}；Quick Look: ${detail}` }
+  }
+}
+
 // ── Window ────────────────────────────────────────────────────────────────────
 let mainWindow = null
 
@@ -222,22 +380,16 @@ function createWindow() {
 // ── FastAPI backend ────────────────────────────────────────────────────────────
 let backendProcess = null
 
-async function startBackend() {
-  if (await probeTcp(API_PORT)) {
-    log(`[api] already running on port ${API_PORT}`)
-    return
-  }
-
+function spawnBackendProcess() {
   const pythonBin  = getPythonBin()
   const serverScript = getApiServerScript()
 
   if (!fs.existsSync(serverScript)) {
-    log(`[warn] api_server.py not found: ${serverScript}`)
-    return
+    throw new Error(`api_server.py not found: ${serverScript}`)
   }
 
   log(`[api] starting: ${pythonBin} ${serverScript}`)
-  backendProcess = spawn(pythonBin, [serverScript], {
+  const proc = spawn(pythonBin, [serverScript], {
     cwd: getPythonScriptsDir(),
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
@@ -251,37 +403,36 @@ async function startBackend() {
         : path.join(__dirname, '..', '..'),
     },
   })
+  backendProcess = proc
+  const startupOutput = []
 
   const fwd = (prefix) => (d) =>
-    d.toString('utf8').split('\n').filter(l => l.trim()).forEach(l => log(`[${prefix}] ${l}`))
+    d.toString('utf8').split('\n').filter(l => l.trim()).forEach(l => {
+      startupOutput.push(l)
+      if (startupOutput.length > 80) startupOutput.shift()
+      log(`[${prefix}] ${l}`)
+    })
 
-  backendProcess.stdout.on('data', fwd('api'))
-  backendProcess.stderr.on('data', fwd('api'))
-  backendProcess.on('exit', (code) => {
+  proc.getStartupOutput = () => startupOutput.join('\n')
+
+  proc.stdout.on('data', fwd('api'))
+  proc.stderr.on('data', fwd('api'))
+  proc.on('exit', (code) => {
     log(`[api] process exited code=${code}`)
-    backendProcess = null
+    if (backendProcess === proc) backendProcess = null
   })
 
-  // Wait up to 10s for API to be ready
-  for (let i = 0; i < 20; i++) {
-    await new Promise(r => setTimeout(r, 500))
-    if (await probeTcp(API_PORT)) {
-      log(`[api] ready on port ${API_PORT}`)
-      sendStatus('api', true)
-      return
-    }
-  }
-  log('[warn] API server startup timeout')
+  return proc
 }
 
-function stopBackend() {
-  if (!backendProcess) return
+function stopBackendProcess(proc = backendProcess) {
+  if (!proc) return
   if (process.platform === 'win32') {
-    try { execSync(`taskkill /F /T /PID ${backendProcess.pid}`, { timeout: 3000 }) } catch (_) {}
+    try { execSync(`taskkill /F /T /PID ${proc.pid}`, { timeout: 3000 }) } catch (_) {}
   } else {
-    backendProcess.kill('SIGTERM')
+    proc.kill('SIGTERM')
   }
-  backendProcess = null
+  if (backendProcess === proc) backendProcess = null
 }
 
 // ── Chrome / CDP ──────────────────────────────────────────────────────────────
@@ -514,6 +665,9 @@ function apiCall(method, urlPath, body = null, options = {}) {
   const retryableCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE'])
 
   return (async () => {
+    if (options.ensureReady !== false) {
+      await backendController.ensureReady()
+    }
     let lastError = null
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
@@ -532,15 +686,32 @@ function apiCall(method, urlPath, body = null, options = {}) {
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
-function probeTcp(port, host = '127.0.0.1', ms = 500) {
+function probeApiReady(timeoutMs = 800) {
   return new Promise((resolve) => {
-    const sock = new net.Socket()
-    const done = (ok) => { try { sock.destroy() } catch (_) {} resolve(ok) }
-    sock.setTimeout(ms)
-    sock.once('connect', () => done(true))
-    sock.once('error', () => done(false))
-    sock.once('timeout', () => done(false))
-    sock.connect(port, host)
+    let done = false
+    const finish = (result) => {
+      if (done) return
+      done = true
+      resolve(result)
+    }
+
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: API_PORT,
+      path: '/health',
+      method: 'GET',
+      timeout: timeoutMs,
+    }, (res) => {
+      res.resume()
+      res.on('end', () => finish(res.statusCode === 200))
+    })
+
+    req.on('error', () => finish(false))
+    req.on('timeout', () => {
+      req.destroy(new Error('timeout'))
+      finish(false)
+    })
+    req.end()
   })
 }
 
@@ -548,6 +719,11 @@ function log(msg) {
   const ts = new Date().toLocaleTimeString('en', { hour12: false })
   const line = `[${ts}] ${msg}`
   console.log(line)
+  try {
+    const logDir = path.join(getCrawshrimpDataDir(), 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.appendFileSync(path.join(logDir, 'desktop.log'), line + '\n', 'utf8')
+  } catch {}
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('log', line)
   }
@@ -559,6 +735,39 @@ function sendStatus(key, value) {
   }
 }
 
+function sendUpdateStatus(status) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('update-status', status)
+  }
+}
+
+const backendController = createBackendController({
+  log,
+  sendStatus,
+  probeReady: () => probeApiReady(),
+  startProcess: () => spawnBackendProcess(),
+  stopProcess: (proc) => stopBackendProcess(proc),
+  intervalMs: 500,
+  attempts: BACKEND_STARTUP_ATTEMPTS,
+  launchRetries: BACKEND_LAUNCH_RETRIES,
+  retryDelayMs: 1200,
+})
+
+const updateService = createUpdateService({
+  app,
+  autoUpdater,
+  log,
+  emit: sendUpdateStatus,
+})
+
+async function startBackend() {
+  await backendController.ensureReady()
+}
+
+function stopBackend() {
+  backendController.stop()
+}
+
 // ── App lifecycle ─────────────────────────────────────────────────────────────
 
 app.whenReady().then(async () => {
@@ -567,7 +776,12 @@ app.whenReady().then(async () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 
-  await startBackend()
+  try {
+    await startBackend()
+    log(`[api] ready on port ${API_PORT}`)
+  } catch (error) {
+    log(`[warn] API backend failed to start: ${error.message}`)
+  }
 
   // Auto-launch Chrome with CDP on startup
   const chromeState = await probeChromeCdp()
@@ -580,6 +794,10 @@ app.whenReady().then(async () => {
     log('[chrome] ' + result.msg)
     sendStatus('chrome', result.ok)
   }
+
+  setTimeout(() => {
+    updateService.checkForUpdates({ manual: false })
+  }, 15000)
 })
 
 app.on('window-all-closed', () => {
@@ -590,13 +808,20 @@ app.on('window-all-closed', () => {
 // ── IPC handlers ──────────────────────────────────────────────────────────────
 
 ipcMain.handle('get-status', async () => ({
-  api:     await probeTcp(API_PORT),
+  api:     await probeApiReady(),
   chrome:  (await probeChromeCdp()).ok,
   apiPort: API_PORT,
   cdpPort: CDP_PORT,
   pythonBin: getPythonBin(),
   dev: IS_DEV,
 }))
+
+ipcMain.handle('update:get-status', async () => updateService.getStatus())
+ipcMain.handle('update:check', async () => updateService.checkForUpdates({ manual: true }))
+ipcMain.handle('update:download', async () => updateService.downloadUpdate())
+ipcMain.handle('update:install', async () => updateService.installDownloadedUpdate())
+ipcMain.handle('update:set-install-deferral', async (_, active) =>
+  updateService.setActiveTaskCount(active ? 1 : 0))
 
 ipcMain.handle('launch-chrome', async (_, customPath) => launchChrome(customPath || ''))
 ipcMain.handle('check-chrome', async () => ({ ok: (await probeChromeCdp()).ok }))
@@ -618,12 +843,13 @@ ipcMain.handle('enable-adapter',   async (_, id, enabled) =>
   apiCall('PATCH', `/adapters/${id}/enable`, { enabled }))
 
 ipcMain.handle('install-adapter', async (_, payload) => {
+  const installMode = payload?.install_mode || 'copy'
   if (payload.path) {
-    return apiCall('POST', '/adapters/install', { path: payload.path })
+    return apiCall('POST', '/adapters/install', { path: payload.path, install_mode: installMode })
   }
   if (payload.file) {
     const raw = fs.readFileSync(payload.file)
-    return apiCall('POST', '/adapters/install', { zip_base64: raw.toString('base64') })
+    return apiCall('POST', '/adapters/install', { zip_base64: raw.toString('base64'), install_mode: installMode })
   }
   return { ok: false, error: 'No path or file provided' }
 })
@@ -632,15 +858,34 @@ ipcMain.handle('get-tasks',       async () => apiCall('GET', '/tasks', null, {
   retries: 20,
   retryDelayMs: 500,
 }))
-ipcMain.handle('run-task',        async (_, aid, tid, params, options) =>
-  apiCall('POST', `/tasks/${aid}/${tid}/run`, {
+ipcMain.handle('probe-task-params', async (_, aid, tid, params, options) =>
+  apiCall('POST', `/tasks/${aid}/${tid}/params/probe`, {
     params: params || {},
     current_tab_id: options?.current_tab_id || '',
   }))
+ipcMain.handle('run-task', async (_, aid, tid, params, options) => {
+  updateService.setActiveTaskCount(1)
+  try {
+    return await apiCall('POST', `/tasks/${aid}/${tid}/run`, {
+      params: params || {},
+      current_tab_id: options?.current_tab_id || '',
+    })
+  } catch (error) {
+    updateService.setActiveTaskCount(0)
+    throw error
+  }
+})
 ipcMain.handle('pause-task',      async (_, aid, tid) => apiCall('POST', `/tasks/${aid}/${tid}/pause`))
 ipcMain.handle('resume-task',     async (_, aid, tid) => apiCall('POST', `/tasks/${aid}/${tid}/resume`))
 ipcMain.handle('stop-task',       async (_, aid, tid) => apiCall('POST', `/tasks/${aid}/${tid}/stop`))
-ipcMain.handle('get-task-status', async (_, aid, tid) => apiCall('GET',  `/tasks/${aid}/${tid}/status`))
+ipcMain.handle('get-task-status', async (_, aid, tid) => {
+  const status = await apiCall('GET', `/tasks/${aid}/${tid}/status`)
+  const liveStatus = String(status?.live?.status || status?.last_run?.status || '').toLowerCase()
+  if (!status?.live || !['running', 'pausing', 'paused', 'stopping'].includes(liveStatus)) {
+    updateService.setActiveTaskCount(0)
+  }
+  return status
+})
 ipcMain.handle('get-task-logs',   async (_, aid, tid) => apiCall('GET',    `/tasks/${aid}/${tid}/logs`))
 ipcMain.handle('clear-task-logs', async (_, aid, tid) => apiCall('DELETE', `/tasks/${aid}/${tid}/logs`))
 
@@ -722,7 +967,11 @@ ipcMain.handle('browse-file', async (_, opts = {}) => {
     ? [{ name: 'Excel / CSV', extensions: ['xlsx', 'xls', 'csv'] }, { name: '所有文件', extensions: ['*'] }]
     : opts.images
       ? [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg'] }, { name: '所有文件', extensions: ['*'] }]
-    : [{ name: '所有文件', extensions: ['*'] }])
+      : opts.zip
+        ? [{ name: 'ZIP 压缩包', extensions: ['zip'] }, { name: '所有文件', extensions: ['*'] }]
+        : opts.pdf
+          ? [{ name: 'PDF 文件', extensions: ['pdf'] }, { name: '所有文件', extensions: ['*'] }]
+          : [{ name: '所有文件', extensions: ['*'] }])
   const res = await dialog.showOpenDialog(mainWindow, {
     title: opts.title || '选择文件',
     properties: props,
@@ -730,6 +979,14 @@ ipcMain.handle('browse-file', async (_, opts = {}) => {
   })
   if (res.canceled) return opts.multi ? [] : ''
   return opts.multi ? (res.filePaths || []) : (res.filePaths[0] || '')
+})
+
+ipcMain.handle('render-pdf-preview', async (_, filePath) => {
+  try {
+    return renderPdfPreviewWithQuickLook(String(filePath || ''))
+  } catch (error) {
+    return { ok: false, error: error.message || String(error) }
+  }
 })
 
 ipcMain.handle('read-excel', async (_, filePath) => {

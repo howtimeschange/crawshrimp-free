@@ -1,0 +1,53 @@
+id: shein-helper
+name: SHEIN 运营助手（免费脱敏版）
+version: 1.4.6
+author: howtimeschange
+description: "SHEIN 页面快照示例。完整商品分析脚本未包含在免费版。"
+entry_url: https://www.shein.com
+tab_match_prefixes:
+  - https://www.shein.com
+
+auth:
+  check_script: auth_check.js
+  login_url: https://www.shein.com
+
+tasks:
+  - id: page_snapshot
+    name: 页面快照（脱敏示例）
+    description: 读取当前页面可见表格或列表文本，导出为 Excel。免费版不包含完整业务自动化脚本。
+    script: page-snapshot.js
+    params:
+      - id: mode
+        type: radio
+        label: 打开方式
+        default: current
+        options:
+          - value: current
+            label: 使用当前标签页
+          - value: new
+            label: 新开标签页
+      - id: keyword
+        type: text
+        label: 关键词过滤
+        placeholder: 可选，按页面文本过滤
+        required: false
+      - id: max_rows
+        type: number
+        label: 最大导出行数
+        default: 50
+        min: 1
+        max: 200
+        step: 1
+    trigger:
+      type: manual
+    output:
+      - type: excel
+        filename: "shein-helper_page_snapshot_{timestamp}.xlsx"
+        columns:
+          - Platform
+          - Task
+          - Index
+          - Page
+          - URL
+          - Text
+          - CapturedAt

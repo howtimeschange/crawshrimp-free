@@ -1,116 +1,88 @@
-# 🦐 抓虾 · crawshrimp（免费版）
+# 抓虾 crawshrimp-free
 
-**通用网页自动化底座** — 安装适配包，点击运行，数据自动导出。
+通用网页自动化桌面底座的免费版。它保留抓虾最新底座能力，并内置一组脱敏示例适配器，方便体验安装、登录态复用、页面脚本注入、Excel 导出和 SDK 开发流程。
 
-[![GitHub release](https://img.shields.io/github/v/release/howtimeschange/crawshrimp-free?label=latest)](https://github.com/howtimeschange/crawshrimp-free/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+> 免费版只包含脱敏示例脚本。完整业务自动化脚本、内部页面探测记录、模板和专项回归不包含在此仓库。
 
-> 这是抓虾的**免费版**，内置部分适配包供免费使用。完整版请访问 [crawshrimp.com](https://crawshrimp.com)。
+## 免费版和完整版的区别
 
----
+| 项目 | 免费版 | 完整版 |
+|------|--------|--------|
+| 底座代码 | 同步到 v1.4.6 | 持续开发 |
+| 内置适配器 | 每个平台 1 个脱敏页面快照脚本 | 各平台完整业务脚本 |
+| 私有云盘/图包类流程 | 不包含脚本 | 包含完整链路 |
+| 页面探测/模板/专项测试 | 已移除内部业务资料 | 内部开发使用 |
+| SDK 文档 | 保留最新 adapter 开发文档 | 保留最新 adapter 开发文档 |
 
-## 是什么
+## 内置脱敏适配器
 
-crawshrimp 是一个桌面应用**底座**（Electron + Python）。它不做具体的爬虫逻辑，而是提供：
+| 适配器 | 平台 | 免费版脚本 |
+|--------|------|------------|
+| `temu` | Temu 卖家后台 | 页面快照导出 |
+| `shopee-plus-v2` | Shopee 卖家后台 | 页面快照导出 |
+| `shopee-webchat-bulk-reply` | Shopee 聊聊 | 页面快照导出 |
+| `lazada-plus-v1` | Lazada Seller Center | 页面快照导出 |
+| `shein-helper` | SHEIN | 页面快照导出 |
+| `jd` | 京东商家后台 | 页面快照导出 |
+| `shenhui-new-arrival` | 图包工具示例站点 | 页面快照导出 |
 
-- 🔌 **插件化适配包（Adapter）** — 每个平台一个包，安装即可使用
-- 🌐 **CDP 直连浏览器** — 脚本在你已登录的 Chrome 里运行，不需要重新登录
-- 💉 **JS 注入执行** — 适配包只写 JS，底座负责注入、分页、超时重试和页面恢复
-- 📊 **自动导出** — Excel / JSON 全自动存文件
-- 🖥 **Vue 3 GUI** — 平台管理、任务面板、数据预览、设置，开箱即用
-
-### 免费版内置适配包
-
-| 适配包 | 平台 | 功能 |
-|--------|------|------|
-| `temu` | Temu 卖家后台 | 商品数据 / 售后数据 / 商品评价 / 站点商品 |
-
-> 完整版支持更多平台和功能，详见 [crawshrimp.com](https://crawshrimp.com)。
-
----
+这些脚本只读取当前页面可见表格或列表文本，并导出 Excel；它们用于展示适配器结构，不包含平台业务操作逻辑。
 
 ## 快速开始
 
-### 方式一：下载桌面版（推荐）
-
-前往 [crawshrimp.com/download.html](https://crawshrimp.com/download.html) 下载对应平台安装包，**无需安装 Python / Node.js**，开箱即用。
-
-- macOS：下载 `.dmg` 安装后，执行 `xattr -cr "/Applications/抓虾.app"` 解除系统隔离
-- Windows：下载 `.exe` 直接安装
-
-使用方式：
-
-1. 下载并安装抓虾
-2. 用 `--remote-debugging-port=9222` 参数启动 Chrome
-3. 在 Chrome 中登录目标平台
-4. 打开抓虾，选择任务运行
-
-### 方式二：从源码启动（开发者）
+### 从源码启动
 
 ```bash
 git clone https://github.com/howtimeschange/crawshrimp-free
 cd crawshrimp-free
 
-# Python 依赖
 python3 -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
+source venv/bin/activate
 pip install -r core/requirements.txt
 
-# 前端依赖
 cd app && npm install && cd ..
-
-# 启动
-bash dev.sh            # 后端
-cd app && npm run dev  # 另开终端，前端
 ```
 
----
+启动带 CDP 的 Chrome：
 
-## 写一个适配包
-
-最小结构：
-
-```
-my-adapter/
-  manifest.yaml
-  my-task.js
+```bash
+/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
+  --remote-debugging-port=9222 \
+  --user-data-dir=/tmp/chrome-crawshrimp
 ```
 
-**manifest.yaml（最简版）**
+启动应用：
 
-```yaml
-id: my-adapter
-name: 我的适配包
-version: 1.0.0
-entry_url: https://example.com
-
-tasks:
-  - id: scrape_data
-    name: 抓取数据
-    script: my-task.js
-    trigger:
-      type: manual
-    output:
-      - type: excel
-        filename: "数据_{date}.xlsx"
+```bash
+bash dev.sh
+# 另开终端
+cd app && npm run dev
 ```
 
-**my-task.js（最简版）**
+## 写适配器
 
-```js
-;(async () => {
-  const data = []
-  document.querySelectorAll('table tr').forEach(row => {
-    const cells = [...row.querySelectorAll('td')].map(td => td.textContent.trim())
-    if (cells.length) data.push({ col1: cells[0], col2: cells[1] })
-  })
-  return { success: true, data, meta: { has_more: false } }
-})()
+SDK 文档在 [sdk/ADAPTER_GUIDE.md](sdk/ADAPTER_GUIDE.md)。推荐从 [sdk/template](sdk/template) 开始：
+
+```bash
+cp -R sdk/template my-adapter
 ```
 
-详细开发文档见 → **[sdk/ADAPTER_GUIDE.md](sdk/ADAPTER_GUIDE.md)**
+开发期建议用 link 模式安装，这样运行时直接读取你正在编辑的目录：
 
----
+```bash
+curl -X POST http://127.0.0.1:18765/adapters/install \
+  -H 'Content-Type: application/json' \
+  -d '{"path": "/absolute/path/to/my-adapter", "install_mode": "link"}'
+```
+
+## 构建
+
+```bash
+cd app
+npm run build
+```
+
+GitHub Actions 会在 `main` 分支构建桌面包，并发布到本仓库的 `desktop-latest` release。
 
 ## License
 

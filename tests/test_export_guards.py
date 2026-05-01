@@ -4,70 +4,18 @@ from core.api_server import _apply_final_export_guards
 
 
 class ExportGuardTests(unittest.TestCase):
-    def test_temu_goods_traffic_detail_dedupes_detail_rows_before_export(self):
+    def test_free_edition_export_guard_preserves_rows(self):
         rows = [
-            {
-                "记录类型": "明细",
-                "外层站点": "全球",
-                "SPU": "965450603",
-                "详情站点筛选": "澳大利亚",
-                "详情时间粒度": "按日",
-                "日期": "2026-03-30",
-                "站点": "澳大利亚站",
-                "详情页码": "1",
-            },
-            {
-                "记录类型": "明细",
-                "外层站点": "全球",
-                "SPU": "965450603",
-                "详情站点筛选": "澳大利亚",
-                "详情时间粒度": "按日",
-                "日期": "2026-03-30",
-                "站点": "澳大利亚站",
-                "详情页码": "3",
-            },
-            {
-                "记录类型": "异常",
-                "外层站点": "全球",
-                "SPU": "965450603",
-                "详情站点筛选": "澳大利亚",
-                "详情时间粒度": "按日",
-                "日期": "",
-                "站点": "",
-                "原因": "详情翻页失败",
-            },
+            {"Text": "first", "URL": "https://example.com/a"},
+            {"Text": "first", "URL": "https://example.com/a"},
         ]
 
-        result = _apply_final_export_guards("temu", "goods_traffic_detail", rows)
+        result = _apply_final_export_guards("temu", "page_snapshot", rows)
 
-        self.assertEqual(len(result), 2)
-        self.assertEqual(result[0]["详情页码"], "1")
-        self.assertEqual(result[1]["记录类型"], "异常")
+        self.assertEqual(result, rows)
 
-    def test_export_guard_does_not_affect_other_tasks(self):
-        rows = [
-            {
-                "记录类型": "明细",
-                "外层站点": "全球",
-                "SPU": "965450603",
-                "详情站点筛选": "澳大利亚",
-                "详情时间粒度": "按日",
-                "日期": "2026-03-30",
-                "站点": "澳大利亚站",
-            },
-            {
-                "记录类型": "明细",
-                "外层站点": "全球",
-                "SPU": "965450603",
-                "详情站点筛选": "澳大利亚",
-                "详情时间粒度": "按日",
-                "日期": "2026-03-30",
-                "站点": "澳大利亚站",
-            },
-        ]
-
-        result = _apply_final_export_guards("temu", "goods_traffic_list", rows)
-        self.assertEqual(len(result), 2)
+    def test_export_guard_normalizes_none_to_empty_list(self):
+        self.assertEqual(_apply_final_export_guards("temu", "page_snapshot", None), [])
 
 
 if __name__ == "__main__":

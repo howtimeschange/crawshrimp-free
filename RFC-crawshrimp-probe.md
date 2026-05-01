@@ -441,11 +441,11 @@ adapters/<adapter_id>/notes/<task>-dom-findings-YYYY-MM-DD.md
 ```json
 {
   "adapter_id": "temu",
-  "task_id": "goods_traffic_detail",
-  "goal": "识别详情抽屉的切换信号与可复用接口",
+  "task_id": "page_snapshot",
+  "goal": "识别当前页列表结构与可读文本",
   "mode": "current",
   "current_tab_id": "ABC123",
-  "profile": "goods_traffic_detail",
+  "profile": "page_snapshot",
   "safe_auto": true,
   "capture_response_body": true,
   "materialize_note": true
@@ -871,10 +871,9 @@ Done 标准：
 
 针对高价值页面做 smoke checklist：
 
-- Temu `goods_traffic_detail`
-- Temu `bill_center`
-- Lazada `voucher_batch_create`
-- Shopee `live_voucher_batch_create`
+- Temu `page_snapshot`
+- Shopee `page_snapshot`
+- Lazada `page_snapshot`
 
 只验证：
 

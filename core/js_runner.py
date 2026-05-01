@@ -14,10 +14,10 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Awaitable, Callable, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen, ProxyHandler
 
 import websockets
 
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 120
-MAX_PAGES = 100
+MAX_PAGES = 1000
 MAX_PHASES = 9999
 NAVIGATION_ERROR_MARKERS = (
     "Inspected target navigated or closed",
@@ -104,6 +104,10 @@ class JSRunner:
         """用 CDP Input.dispatchMouseEvent 在真实坐标上执行鼠标点击。
         这能触发 React 合成事件，而 JS dispatchEvent 无法做到。
         """
+        try:
+            await self._cdp_send("Page.bringToFront", {})
+        except Exception:
+            logger.debug("Page.bringToFront failed before cdp_mouse_click", exc_info=True)
         for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
             params: dict = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
             if evt_type == "mouseMoved":
@@ -243,6 +247,165 @@ class JSRunner:
 
         return result
 
+    async def _cdp_send_on_ws(
+        self,
+        method: str,
+        params: dict,
+        *,
+        ws,
+        timeout: float = 10.0,
+        event_handler: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
+        msg_id = self._next_id()
+        await ws.send(json.dumps({
+            "id": msg_id,
+            "method": method,
+            "params": params,
+        }))
+
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+            msg = json.loads(raw)
+            if msg.get("id") == msg_id:
+                return msg
+            if event_handler is not None and isinstance(msg, dict):
+                try:
+                    event_handler(msg)
+                except Exception:
+                    logger.debug("file chooser event handler failed", exc_info=True)
+
+    async def _upload_via_file_chooser_item(self, item: dict) -> dict:
+        clicks = (item or {}).get("clicks") or []
+        raw_files = (item or {}).get("files") or []
+        label = str((item or {}).get("label") or "file_chooser_upload").strip() or "file_chooser_upload"
+        timeout_ms = max(int((item or {}).get("timeout_ms") or 12000), 1000)
+        settle_ms = max(int((item or {}).get("settle_ms") or 500), 0)
+
+        if not clicks:
+            return {
+                "success": False,
+                "label": label,
+                "error": "file_chooser_upload 缺少 clicks",
+            }
+        if not isinstance(raw_files, list) or not raw_files:
+            return {
+                "success": False,
+                "label": label,
+                "error": "file_chooser_upload 缺少文件列表",
+            }
+
+        files = [str(self._resolve_local_file(path)) for path in raw_files]
+        chooser_event: dict[str, Any] = {}
+
+        def capture_event(message: dict) -> None:
+            nonlocal chooser_event
+            if message.get("method") == "Page.fileChooserOpened" and not chooser_event:
+                chooser_event = dict(message.get("params") or {})
+
+        async with websockets.connect(self.ws_url, max_size=50 * 1024 * 1024, proxy=None) as ws:
+            await self._cdp_send_on_ws("Page.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
+            await self._cdp_send_on_ws("DOM.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
+            await self._cdp_send_on_ws("Runtime.enable", {}, timeout=10, ws=ws, event_handler=capture_event)
+            await self._cdp_send_on_ws("Page.bringToFront", {}, timeout=10, ws=ws, event_handler=capture_event)
+            await self._cdp_send_on_ws(
+                "Page.setInterceptFileChooserDialog",
+                {"enabled": True},
+                timeout=10,
+                ws=ws,
+                event_handler=capture_event,
+            )
+
+            try:
+                for click in clicks:
+                    x = float(click["x"])
+                    y = float(click["y"])
+                    delay_ms = int(click.get("delay_ms", 120))
+                    for evt_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+                        params: dict[str, Any] = {"type": evt_type, "x": x, "y": y, "modifiers": 0}
+                        if evt_type == "mouseMoved":
+                            params.update({"button": "none", "clickCount": 0})
+                        elif evt_type == "mousePressed":
+                            params.update({"button": "left", "clickCount": 1, "buttons": 1})
+                        else:
+                            params.update({"button": "left", "clickCount": 1, "buttons": 0})
+                        await self._cdp_send_on_ws(
+                            "Input.dispatchMouseEvent",
+                            params,
+                            timeout=10,
+                            ws=ws,
+                            event_handler=capture_event,
+                        )
+                    if delay_ms > 0:
+                        await asyncio.sleep(delay_ms / 1000.0)
+
+                deadline = time.monotonic() + (timeout_ms / 1000.0)
+                while not chooser_event and time.monotonic() < deadline:
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        continue
+                    capture_event(json.loads(raw))
+
+                backend_node_id = int(chooser_event.get("backendNodeId") or 0)
+                if backend_node_id <= 0:
+                    return {
+                        "success": False,
+                        "label": label,
+                        "error": "未捕获到原生文件选择器",
+                    }
+
+                response = await self._cdp_send_on_ws(
+                    "DOM.setFileInputFiles",
+                    {
+                        "files": files,
+                        "backendNodeId": backend_node_id,
+                    },
+                    timeout=10,
+                    ws=ws,
+                    event_handler=capture_event,
+                )
+                if "error" in response:
+                    return {
+                        "success": False,
+                        "label": label,
+                        "error": str(response.get("error") or "DOM.setFileInputFiles 失败"),
+                    }
+
+                if settle_ms > 0:
+                    await asyncio.sleep(settle_ms / 1000.0)
+
+                return {
+                    "success": True,
+                    "label": label,
+                    "files": files,
+                    "fileCount": len(files),
+                    "mode": str(chooser_event.get("mode") or "").strip(),
+                    "backendNodeId": backend_node_id,
+                }
+            finally:
+                try:
+                    await self._cdp_send_on_ws(
+                        "Page.setInterceptFileChooserDialog",
+                        {"enabled": False},
+                        timeout=5,
+                        ws=ws,
+                        event_handler=capture_event,
+                    )
+                except Exception:
+                    logger.debug("failed to disable file chooser interception", exc_info=True)
+
+    async def upload_via_file_chooser(self, items: list[dict], strict: bool = False) -> dict:
+        results: list[dict] = []
+        for item in items or []:
+            result = await self._upload_via_file_chooser_item(item or {})
+            results.append(result)
+            if strict and not result.get("success"):
+                raise RuntimeError(str(result.get("error") or "file chooser upload failed"))
+        return {
+            "ok": all(bool(item.get("success")) for item in results) if results else True,
+            "items": results,
+        }
+
     def _sanitize_artifact_filename(self, raw_name: str, fallback: str = "download.bin") -> str:
         name = Path(str(raw_name or "")).name
         name = re.sub(r"[\x00-\x1f]+", "", name)
@@ -339,7 +502,7 @@ class JSRunner:
 
         return newest[1] if newest else None
 
-    def _build_artifact_target_path(self, filename: str = "", source_url: str = "") -> Path:
+    def _build_artifact_target_path(self, filename: str = "", source_url: str = "", reuse_existing: bool = False) -> Path:
         raw_name = str(filename or "").strip() or self._derive_url_filename(source_url)
         clean_name = self._sanitize_artifact_filename(raw_name)
         source_suffix = ""
@@ -350,7 +513,10 @@ class JSRunner:
                 source_suffix = ""
         if source_suffix and not Path(clean_name).suffix:
             clean_name = f"{clean_name}{source_suffix}"
-        return self._ensure_unique_artifact_path(self.artifact_dir / clean_name)
+        target = self.artifact_dir / clean_name
+        if reuse_existing and target.exists():
+            return target
+        return self._ensure_unique_artifact_path(target)
 
     def _merge_runtime_shared(self, shared: Optional[dict], shared_key: str, value: Any, append: bool = False) -> dict:
         merged = dict(shared or {})
@@ -701,24 +867,66 @@ class JSRunner:
         finally:
             if temp_tab_id:
                 try:
-                    urlopen(f"{bridge.cdp_url}/json/close/{temp_tab_id}", timeout=3)
+                    bridge.close_tab(temp_tab_id)
                 except Exception:
                     logger.debug("Failed to close temporary capture tab %s", temp_tab_id, exc_info=True)
 
-    def _download_url_sync(self, url: str, target_path: Path, headers: Optional[dict[str, str]] = None, timeout: int = 60) -> dict:
+    def _download_url_sync(
+        self,
+        url: str,
+        target_path: Path,
+        headers: Optional[dict[str, str]] = None,
+        timeout: int = 60,
+        no_proxy: bool = False,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
         request = Request(url, headers=headers or {})
+        partial_path = target_path.with_name(f"{target_path.name}.part")
+
+        def cleanup_partial() -> None:
+            try:
+                if partial_path.exists() and partial_path.is_file():
+                    partial_path.unlink()
+            except Exception:
+                logger.debug("Failed to clean partial url download %s", partial_path, exc_info=True)
+
         try:
-            with urlopen(request, timeout=max(timeout, 1)) as response:
+            opener = build_opener(ProxyHandler({})) if no_proxy else None
+            open_url = opener.open if opener else urlopen
+            with open_url(request, timeout=max(timeout, 1)) as response:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                target_path.write_bytes(response.read())
+                cleanup_partial()
+                with partial_path.open("wb") as handle:
+                    bytes_written = 0
+                    total_bytes = 0
+                    try:
+                        total_bytes = int(response.headers.get("Content-Length") or 0)
+                    except Exception:
+                        total_bytes = 0
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        bytes_written += len(chunk)
+                        if progress_callback is not None:
+                            progress_callback({
+                                "bytes_downloaded": bytes_written,
+                                "bytes_delta": len(chunk),
+                                "bytes_total": total_bytes,
+                            })
+                partial_path.replace(target_path)
                 content_type = response.headers.get("Content-Type", "")
                 return {
                     "success": True,
                     "path": str(target_path),
                     "finalUrl": response.geturl(),
                     "contentType": content_type,
+                    "bytes": target_path.stat().st_size if target_path.exists() else 0,
+                    "contentLength": int(response.headers.get("Content-Length") or 0) if str(response.headers.get("Content-Length") or "").isdigit() else 0,
                 }
         except HTTPError as e:
+            cleanup_partial()
             body = ""
             try:
                 body = e.read().decode("utf-8", "ignore")[:500]
@@ -731,9 +939,17 @@ class JSRunner:
                 "path": str(target_path),
             }
         except URLError as e:
+            cleanup_partial()
             return {
                 "success": False,
                 "error": f"URL error: {e.reason}",
+                "path": str(target_path),
+            }
+        except Exception as e:
+            cleanup_partial()
+            return {
+                "success": False,
+                "error": f"下载异常: {e}",
                 "path": str(target_path),
             }
 
@@ -815,7 +1031,7 @@ class JSRunner:
         finally:
             if temp_tab_id:
                 try:
-                    urlopen(f"{bridge.cdp_url}/json/close/{temp_tab_id}", timeout=3)
+                    bridge.close_tab(temp_tab_id)
                 except Exception:
                     logger.debug("Failed to close temporary browser download tab %s", temp_tab_id, exc_info=True)
             shutil.rmtree(temp_download_dir, ignore_errors=True)
@@ -844,7 +1060,7 @@ class JSRunner:
             if "bill-download-with-detail" not in url and "agentseller" not in url and url != "about:blank":
                 continue
             try:
-                urlopen(f"{bridge.cdp_url}/json/close/{tab_id}", timeout=3)
+                bridge.close_tab(tab_id)
             except Exception:
                 logger.debug("Failed to close click-opened tab %s", tab_id, exc_info=True)
 
@@ -866,7 +1082,7 @@ class JSRunner:
             ):
                 continue
             try:
-                urlopen(f"{bridge.cdp_url}/json/close/{tab_id}", timeout=3)
+                bridge.close_tab(tab_id)
             except Exception:
                 logger.debug("Failed to close transient download tab %s", tab_id, exc_info=True)
 
@@ -1165,62 +1381,279 @@ class JSRunner:
             "items": results,
         }
 
-    async def download_urls(self, items: list[dict], strict: bool = False) -> dict:
-        results: list[dict] = []
+    async def _download_url_item(
+        self,
+        item: dict,
+        default_retry_attempts: int = 1,
+        default_retry_delay_ms: int = 0,
+        default_timeout_seconds: Optional[int] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
+        url = str((item or {}).get("url") or "").strip()
+        filename = str((item or {}).get("filename") or "").strip()
+        label = str((item or {}).get("label") or filename or self._derive_url_filename(url)).strip()
+        browser_session = bool((item or {}).get("browser_session") or (item or {}).get("browserSession"))
+        no_proxy = bool((item or {}).get("no_proxy") or (item or {}).get("noProxy"))
+        headers_raw = (item or {}).get("headers") or {}
+        headers = {
+            str(key): str(value)
+            for key, value in headers_raw.items()
+            if str(key or "").strip() and value is not None
+        } if isinstance(headers_raw, dict) else {}
 
-        for item in items or []:
-            url = str((item or {}).get("url") or "").strip()
-            filename = str((item or {}).get("filename") or "").strip()
-            label = str((item or {}).get("label") or filename or self._derive_url_filename(url)).strip()
-            browser_session = bool((item or {}).get("browser_session") or (item or {}).get("browserSession"))
-            headers_raw = (item or {}).get("headers") or {}
-            headers = {
-                str(key): str(value)
-                for key, value in headers_raw.items()
-                if str(key or "").strip() and value is not None
-            } if isinstance(headers_raw, dict) else {}
+        if not url:
+            return {
+                "success": False,
+                "label": label or "download",
+                "filename": filename,
+                "error": "download_urls 缺少 url",
+                "attempts": 0,
+            }
 
-            if not url:
+        target_path = self._build_artifact_target_path(filename, url, reuse_existing=True)
+        if target_path.is_file() and target_path.stat().st_size > 0:
+            saved_path = str(target_path)
+            if saved_path not in self.runtime_output_files:
+                self.runtime_output_files.append(saved_path)
+            return {
+                "success": True,
+                "path": saved_path,
+                "label": label or target_path.name,
+                "filename": target_path.name,
+                "url": url,
+                "attempts": 0,
+                "skipped_existing": True,
+                "bytes": target_path.stat().st_size,
+            }
+        retry_attempts = int((item or {}).get("retry_attempts") or (item or {}).get("retryAttempts") or default_retry_attempts or 1)
+        retry_attempts = max(retry_attempts, 1)
+        retry_delay_ms = int((item or {}).get("retry_delay_ms") or (item or {}).get("retryDelayMs") or default_retry_delay_ms or 0)
+        retry_delay_ms = max(retry_delay_ms, 0)
+        item_timeout = (
+            (item or {}).get("timeout_seconds")
+            or (item or {}).get("timeoutSeconds")
+            or (item or {}).get("timeout")
+            or default_timeout_seconds
+            or max(self.timeout, 30)
+        )
+        try:
+            timeout_seconds = max(1, int(item_timeout))
+        except Exception:
+            timeout_seconds = max(self.timeout, 30)
+        last_result: Optional[dict] = None
+
+        for attempt in range(1, retry_attempts + 1):
+            try:
+                if browser_session:
+                    result = await self._download_via_browser_session(
+                        url,
+                        target_path,
+                        timeout_ms=timeout_seconds * 1000,
+                    )
+                else:
+                    result = await asyncio.to_thread(
+                        self._download_url_sync,
+                        url,
+                        target_path,
+                        headers,
+                        timeout_seconds,
+                        no_proxy,
+                        progress_callback,
+                    )
+            except Exception as e:
                 result = {
                     "success": False,
-                    "label": label or "download",
-                    "filename": filename,
-                    "error": "download_urls 缺少 url",
+                    "path": str(target_path),
+                    "error": f"下载异常: {e}",
                 }
-                results.append(result)
-                if strict:
-                    raise RuntimeError(result["error"])
-                continue
 
-            target_path = self._build_artifact_target_path(filename, url)
-            if browser_session:
-                result = await self._download_via_browser_session(
-                    url,
-                    target_path,
-                    timeout_ms=max(self.timeout, 30) * 1000,
-                )
-            else:
-                result = await asyncio.to_thread(
-                    self._download_url_sync,
-                    url,
-                    target_path,
-                    headers,
-                    max(self.timeout, 30),
-                )
             result["label"] = label or target_path.name
             result["filename"] = Path(str(result.get("path") or target_path)).name
             result["url"] = url
+            result["attempts"] = attempt
+
             if result.get("success"):
                 saved_path = str(result.get("path") or target_path)
                 if saved_path not in self.runtime_output_files:
                     self.runtime_output_files.append(saved_path)
-            elif strict:
-                raise RuntimeError(str(result.get("error") or f"下载失败: {label or url}"))
-            results.append(result)
+                return result
 
+            last_result = result
+            failed_path = Path(str(result.get("path") or target_path)).expanduser()
+            try:
+                if failed_path.exists() and failed_path.is_file():
+                    failed_path.unlink()
+            except Exception:
+                logger.debug("Failed to clean partial download %s", failed_path, exc_info=True)
+
+            if attempt < retry_attempts and retry_delay_ms > 0:
+                await asyncio.sleep(retry_delay_ms / 1000.0)
+
+        final_result = dict(last_result or {
+            "success": False,
+            "label": label or target_path.name,
+            "filename": target_path.name,
+            "url": url,
+            "error": f"下载失败: {label or url}",
+        })
+        final_result["attempts"] = retry_attempts
+        if retry_attempts > 1 and final_result.get("error"):
+            final_result["error"] = f"{final_result['error']}（已重试 {retry_attempts} 次）"
+        return final_result
+
+    async def download_urls(
+        self,
+        items: list[dict],
+        strict: bool = False,
+        concurrency: int = 1,
+        retry_attempts: int = 1,
+        retry_delay_ms: int = 0,
+        timeout_seconds: Optional[int] = None,
+        progress_total: Optional[int] = None,
+        progress_completed_offset: int = 0,
+        progress_success_offset: int = 0,
+        progress_failed_offset: int = 0,
+        progress_callback: Optional[Callable[[dict], Awaitable[None]]] = None,
+    ) -> dict:
+        normalized_items = list(items or [])
+        if not normalized_items:
+            return {"ok": True, "items": []}
+
+        concurrency = max(1, int(concurrency or 1))
+        retry_attempts = max(1, int(retry_attempts or 1))
+        retry_delay_ms = max(0, int(retry_delay_ms or 0))
+        if timeout_seconds is not None:
+            timeout_seconds = max(1, int(timeout_seconds or 1))
+        results: list[Optional[dict]] = [None] * len(normalized_items)
+        semaphore = asyncio.Semaphore(concurrency)
+        progress_lock = asyncio.Lock()
+        loop = asyncio.get_running_loop()
+        started_at = time.monotonic()
+        last_speed_sample = {"time": started_at, "bytes": 0}
+        current_speed_bps = 0
+        active_items: dict[int, dict] = {}
+        progress_state = {
+            "completed": max(0, int(progress_completed_offset or 0)),
+            "success": max(0, int(progress_success_offset or 0)),
+            "failed": max(0, int(progress_failed_offset or 0)),
+            "total": max(int(progress_total or 0), len(normalized_items) + max(0, int(progress_completed_offset or 0))),
+            "completed_bytes": 0,
+        }
+
+        def build_progress_snapshot(result: Optional[dict] = None) -> dict:
+            nonlocal current_speed_bps
+            now = time.monotonic()
+            active_bytes = sum(int(item.get("bytes_downloaded") or 0) for item in active_items.values())
+            observed_bytes = int(progress_state["completed_bytes"]) + active_bytes
+            elapsed = max(now - started_at, 0.001)
+            sample_elapsed = now - float(last_speed_sample["time"])
+            if sample_elapsed >= 0.5:
+                delta = max(0, observed_bytes - int(last_speed_sample["bytes"]))
+                current_speed_bps = int(delta / sample_elapsed) if sample_elapsed > 0 else 0
+                last_speed_sample["time"] = now
+                last_speed_sample["bytes"] = observed_bytes
+            active_labels = [
+                str(item.get("label") or item.get("filename") or item.get("url") or "").strip()
+                for item in active_items.values()
+                if str(item.get("label") or item.get("filename") or item.get("url") or "").strip()
+            ]
+            active_total_bytes = sum(int(item.get("bytes_total") or 0) for item in active_items.values())
+            snapshot = {
+                "download_total": progress_state["total"],
+                "download_completed": progress_state["completed"],
+                "download_success": progress_state["success"],
+                "download_failed": progress_state["failed"],
+                "download_active": progress_state["completed"] < progress_state["total"] or bool(active_items),
+                "download_current_label": active_labels[0] if active_labels else "",
+                "download_active_labels": active_labels[:6],
+                "download_active_count": len(active_items),
+                "download_bytes_completed": observed_bytes,
+                "download_total_bytes": int(progress_state["completed_bytes"]) + active_total_bytes if active_total_bytes else int(progress_state["completed_bytes"]),
+                "download_speed_bps": current_speed_bps if active_items else 0,
+                "download_elapsed_seconds": round(elapsed, 3),
+            }
+            if result is not None:
+                snapshot.update({
+                    "download_last_label": str(result.get("label") or result.get("filename") or result.get("url") or "").strip(),
+                    "download_last_success": bool(result.get("success")),
+                })
+            return snapshot
+
+        async def emit_progress(snapshot: dict) -> None:
+            if progress_callback is not None:
+                await progress_callback(snapshot)
+
+        async def mark_started(index: int, item: dict) -> None:
+            async with progress_lock:
+                active_items[index] = {
+                    "label": str((item or {}).get("label") or (item or {}).get("filename") or (item or {}).get("url") or "").strip(),
+                    "filename": str((item or {}).get("filename") or "").strip(),
+                    "url": str((item or {}).get("url") or "").strip(),
+                    "bytes_downloaded": 0,
+                    "bytes_total": 0,
+                }
+                snapshot = build_progress_snapshot()
+            await emit_progress(snapshot)
+
+        async def mark_stream(index: int, progress: dict) -> None:
+            async with progress_lock:
+                active = active_items.get(index)
+                if not active:
+                    return
+                active["bytes_downloaded"] = max(int(active.get("bytes_downloaded") or 0), int(progress.get("bytes_downloaded") or 0))
+                if int(progress.get("bytes_total") or 0) > 0:
+                    active["bytes_total"] = int(progress.get("bytes_total") or 0)
+                snapshot = build_progress_snapshot()
+            await emit_progress(snapshot)
+
+        def make_thread_progress(index: int) -> Callable[[dict], None]:
+            last_emit = {"time": 0.0, "bytes": 0}
+
+            def report(progress: dict) -> None:
+                now = time.monotonic()
+                downloaded = int((progress or {}).get("bytes_downloaded") or 0)
+                if now - float(last_emit["time"]) < 0.75 and downloaded - int(last_emit["bytes"]) < 1024 * 1024:
+                    return
+                last_emit["time"] = now
+                last_emit["bytes"] = downloaded
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(mark_stream(index, dict(progress or {})))
+                )
+
+            return report
+
+        async def worker(index: int, item: dict) -> None:
+            async with semaphore:
+                await mark_started(index, item)
+                result = await self._download_url_item(
+                    item,
+                    default_retry_attempts=retry_attempts,
+                    default_retry_delay_ms=retry_delay_ms,
+                    default_timeout_seconds=timeout_seconds,
+                    progress_callback=make_thread_progress(index) if progress_callback is not None else None,
+                )
+            results[index] = result
+
+            async with progress_lock:
+                active_items.pop(index, None)
+                progress_state["completed"] += 1
+                if result.get("success"):
+                    progress_state["success"] += 1
+                else:
+                    progress_state["failed"] += 1
+                progress_state["completed_bytes"] += int(result.get("bytes") or 0)
+                snapshot = build_progress_snapshot(result)
+            await emit_progress(snapshot)
+
+        await asyncio.gather(*(worker(index, item) for index, item in enumerate(normalized_items)))
+        finalized = [dict(item or {}) for item in results]
+        if strict:
+            first_error = next((item for item in finalized if not item.get("success")), None)
+            if first_error:
+                raise RuntimeError(str(first_error.get("error") or f"下载失败: {first_error.get('label') or first_error.get('url') or ''}"))
         return {
-            "ok": all(bool(item.get("success")) for item in results) if results else True,
-            "items": results,
+            "ok": all(bool(item.get("success")) for item in finalized) if finalized else True,
+            "items": finalized,
         }
 
     async def evaluate(self, expression: str) -> JSResult:
@@ -1234,7 +1667,17 @@ class JSRunner:
         if "error" in msg:
             return JSResult(success=False, error=str(msg["error"]))
 
-        result = msg.get("result", {}).get("result", {})
+        payload = msg.get("result", {})
+        exception = payload.get("exceptionDetails") or {}
+        if exception:
+            description = (
+                str((exception.get("exception") or {}).get("description") or "").strip()
+                or str(exception.get("text") or "").strip()
+                or "JavaScript execution failed"
+            )
+            return JSResult(success=False, error=description)
+
+        result = payload.get("result", {})
         if result.get("type") == "undefined":
             return JSResult(success=False, error="脚本未返回值（忘记 return？）")
 
@@ -1266,6 +1709,12 @@ class JSRunner:
                     tab = candidates[0]
                 elif len(candidates) > 1:
                     tab = candidates[0]
+        if not tab and self.tab_url:
+            try:
+                tab = bridge.new_tab(str(self.tab_url).strip())
+                logger.info("运行中的 Chrome 标签页已丢失，重新打开入口页恢复连接: %s", self.tab_url)
+            except Exception as e:
+                logger.info("重新打开入口页失败: %s", e)
         if not tab:
             raise RuntimeError(f"导航后找不到原标签页: {self.tab_id}")
         ws_url = tab.get("webSocketDebuggerUrl", "")
@@ -1303,24 +1752,35 @@ class JSRunner:
         if not result.success:
             raise RuntimeError(result.error or "failed to persist run params")
 
-    def _build_phase_preamble(self, page: int, phase: str, run_token: str, shared: dict) -> str:
+    def _build_phase_preamble(self, page: int, phase: str, run_token: str, shared: dict, params_json: str) -> str:
         storage_key = json.dumps(self._params_storage_key(run_token), ensure_ascii=False)
+        payload_json = json.dumps(params_json, ensure_ascii=False)
         return (
-            f"window.__CRAWSHRIMP_PAGE__ = {page};\n"
-            f"window.__CRAWSHRIMP_PHASE__ = {json.dumps(phase, ensure_ascii=False)};\n"
-            f"window.__CRAWSHRIMP_RUN_TOKEN__ = {json.dumps(run_token, ensure_ascii=False)};\n"
-            f"window.__CRAWSHRIMP_SHARED__ = {json.dumps(shared, ensure_ascii=False)};\n"
-            "try {\n"
-            "  if (!window.__CRAWSHRIMP_PARAMS__) {\n"
-            f"    const storageKey = {storage_key};\n"
-            "    let raw = null;\n"
-            "    try { raw = window.sessionStorage.getItem(storageKey); } catch (e) {}\n"
-            "    if (!raw && typeof window.name === 'string' && window.name.startsWith(storageKey + '\\n')) {\n"
-            "      raw = window.name.slice(storageKey.length + 1);\n"
+            "(() => {\n"
+            f"  window.__CRAWSHRIMP_PAGE__ = {page};\n"
+            f"  window.__CRAWSHRIMP_PHASE__ = {json.dumps(phase, ensure_ascii=False)};\n"
+            f"  window.__CRAWSHRIMP_RUN_TOKEN__ = {json.dumps(run_token, ensure_ascii=False)};\n"
+            f"  window.__CRAWSHRIMP_SHARED__ = {json.dumps(shared, ensure_ascii=False)};\n"
+            f"  const __crawshrimpStorageKey = {storage_key};\n"
+            f"  const __crawshrimpParamsPayload = {payload_json};\n"
+            "  try {\n"
+            "    try {\n"
+            "      window.sessionStorage.setItem(__crawshrimpStorageKey, __crawshrimpParamsPayload);\n"
+            "    } catch (storageError) {\n"
+            "      window.name = __crawshrimpStorageKey + '\\n' + __crawshrimpParamsPayload;\n"
             "    }\n"
-            "    if (raw) window.__CRAWSHRIMP_PARAMS__ = JSON.parse(raw);\n"
+            "    window.__CRAWSHRIMP_PARAMS__ = JSON.parse(__crawshrimpParamsPayload);\n"
+            "  } catch (e) {\n"
+            "    if (!window.__CRAWSHRIMP_PARAMS__) {\n"
+            "      let raw = null;\n"
+            "      try { raw = window.sessionStorage.getItem(__crawshrimpStorageKey); } catch (storageError) {}\n"
+            "      if (!raw && typeof window.name === 'string' && window.name.startsWith(__crawshrimpStorageKey + '\\n')) {\n"
+            "        raw = window.name.slice(__crawshrimpStorageKey.length + 1);\n"
+            "      }\n"
+            "      if (raw) window.__CRAWSHRIMP_PARAMS__ = JSON.parse(raw);\n"
+            "    }\n"
             "  }\n"
-            "} catch (e) {}\n"
+            "})();\n"
         )
 
     async def _clear_run_params(self, run_token: str) -> None:
@@ -1432,7 +1892,7 @@ class JSRunner:
 
                     for phase_index in range(1, MAX_PHASES + 1):
                         await cooperate("before_phase", page, phase, shared)
-                        preamble = self._build_phase_preamble(page, phase, run_token, shared)
+                        preamble = self._build_phase_preamble(page, phase, run_token, shared, params_json)
                         payload = preamble + script
                         timeout_retry = False
                         while True:
@@ -1455,7 +1915,8 @@ class JSRunner:
 
                         meta = result.meta or {}
                         action = meta.get("action") or "complete"
-                        shared = meta.get("shared") or shared
+                        if "shared" in meta:
+                            shared = meta.get("shared")
 
                         if result.data:
                             all_data.extend(result.data)
@@ -1493,6 +1954,32 @@ class JSRunner:
                             await asyncio.sleep(post_sleep)
                             next_phase = meta.get("next_phase") or phase
                             logger.info(f"inject_files: page={page} phase={phase} 注入 {len(items)} 个文件输入 -> {next_phase}")
+                            phase = str(next_phase)
+                            await self._refresh_ws_url()
+                            continue
+
+                        if action == "file_chooser_upload":
+                            items = meta.get("items") or []
+                            strict = bool(meta.get("strict"))
+                            shared_key = str(meta.get("shared_key") or "").strip()
+                            shared_append = bool(meta.get("shared_append"))
+
+                            await cooperate("before_file_chooser_upload", page, phase, shared, {
+                                "file_item_total": len(items),
+                            })
+                            upload_result = await self.upload_via_file_chooser(items, strict=strict)
+                            shared = self._merge_runtime_shared(shared, shared_key, upload_result, append=shared_append)
+                            post_sleep = float(meta.get("sleep_ms", 500)) / 1000.0
+                            await cooperate("before_sleep", page, phase, shared, {"sleep_ms": int(post_sleep * 1000)})
+                            await asyncio.sleep(post_sleep)
+                            next_phase = meta.get("next_phase") or phase
+                            logger.info(
+                                "file_chooser_upload: page=%s phase=%s 上传 %s 组文件 -> %s",
+                                page,
+                                phase,
+                                len(items),
+                                next_phase,
+                            )
                             phase = str(next_phase)
                             await self._refresh_ws_url()
                             continue
@@ -1588,11 +2075,43 @@ class JSRunner:
                             strict = bool(meta.get("strict"))
                             shared_key = str(meta.get("shared_key") or "").strip()
                             shared_append = bool(meta.get("shared_append"))
+                            concurrency = int(meta.get("concurrency") or meta.get("max_concurrency") or 1)
+                            retry_attempts = int(meta.get("retry_attempts") or meta.get("retryAttempts") or meta.get("retries") or 1)
+                            retry_delay_ms = int(meta.get("retry_delay_ms") or meta.get("retryDelayMs") or 0)
+                            timeout_seconds_raw = meta.get("timeout_seconds") or meta.get("timeoutSeconds") or meta.get("timeout")
+                            timeout_seconds = int(timeout_seconds_raw) if timeout_seconds_raw else None
+                            progress_total_raw = meta.get("progress_total") or meta.get("download_progress_total")
+                            progress_completed_offset = int(meta.get("progress_completed_offset") or meta.get("download_completed_offset") or 0)
+                            progress_success_offset = int(meta.get("progress_success_offset") or meta.get("download_success_offset") or 0)
+                            progress_failed_offset = int(meta.get("progress_failed_offset") or meta.get("download_failed_offset") or 0)
+                            progress_total = int(progress_total_raw) if progress_total_raw else len(items) + progress_completed_offset
 
                             await cooperate("before_download_urls", page, phase, shared, {
-                                "download_item_total": len(items),
+                                "download_item_total": progress_total,
+                                "download_batch_total": len(items),
+                                "download_completed": progress_completed_offset,
+                                "download_success": progress_success_offset,
+                                "download_failed": progress_failed_offset,
+                                "download_concurrency": concurrency,
+                                "download_retry_attempts": retry_attempts,
                             })
-                            download_result = await self.download_urls(items, strict=strict)
+
+                            async def report_download_progress(progress_payload: dict) -> None:
+                                await cooperate("download_urls_progress", page, phase, shared, progress_payload)
+
+                            download_result = await self.download_urls(
+                                items,
+                                strict=strict,
+                                concurrency=concurrency,
+                                retry_attempts=retry_attempts,
+                                retry_delay_ms=retry_delay_ms,
+                                timeout_seconds=timeout_seconds,
+                                progress_total=progress_total,
+                                progress_completed_offset=progress_completed_offset,
+                                progress_success_offset=progress_success_offset,
+                                progress_failed_offset=progress_failed_offset,
+                                progress_callback=report_download_progress,
+                            )
                             shared = self._merge_runtime_shared(shared, shared_key, download_result, append=shared_append)
                             next_phase = meta.get("next_phase") or phase
                             sleep_ms = float(meta.get("sleep_ms", 0))
@@ -1682,7 +2201,7 @@ class JSRunner:
                     else:
                         raise RuntimeError(f"脚本阶段执行超过上限 ({MAX_PHASES})，page={page}")
 
-                return all_data
+                raise RuntimeError(f"脚本分页超过上限 ({MAX_PAGES})，最近一页仍返回 has_more=true")
             except RunAbortedError as e:
                 if not e.partial_data:
                     e.partial_data = list(all_data)

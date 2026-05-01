@@ -1,91 +1,21 @@
 id: temu
-name: Temu 运营助手
-version: 1.5.3
+name: Temu 运营助手（免费脱敏版）
+version: 1.4.6
 author: howtimeschange
-description: "Temu 卖家后台数据抓取：商品数据、售后数据、商品评价、站点商品"
+description: "Temu 卖家后台页面快照示例。免费版仅保留脱敏示例任务。"
 entry_url: https://agentseller.temu.com
+tab_match_prefixes:
+  - https://agentseller.temu.com
 
 auth:
   check_script: auth_check.js
   login_url: https://seller.temu.com/login
 
 tasks:
-  - id: goods_data
-    name: 商品数据
-    description: 抓取 Temu 商品数据（支付件数、趋势等），支持时间区间筛选
-    script: goods-data.js
-    params:
-      - id: mode
-        type: radio
-        label: 登录模式
-        default: new
-        options:
-          - value: current
-            label: 在当前页面（已登录）
-          - value: new
-            label: 全新页面（重新导航）
-      - id: time_range
-        type: select
-        label: 时间区间
-        default: ""
-        options:
-          - value: ""
-            label: 默认（不修改）
-          - value: "昨日"
-            label: 昨日
-          - value: "近7日"
-            label: 近 7 日
-          - value: "近30日"
-            label: 近 30 日
-          - value: "自定义"
-            label: 自定义日期
-        hint: 选择「自定义日期」后将出现日期选择器，区间不超过 31 天
-      - id: custom_range
-        type: date_range
-        label: 自定义日期
-        hint: 仅在「时间区间」选择"自定义"时生效，区间不超过 31 天
-    trigger:
-      type: manual
-    output:
-      - type: excel
-        filename: "{shop_name}_商品数据_{time_scope}_{date_range}_{timestamp}.xlsx"
-
-  - id: aftersales
-    name: 售后数据
-    description: 抓取 Temu 商家后台售后管理数据，支持多地区切换
-    script: aftersales.js
-    params:
-      - id: mode
-        type: radio
-        label: 登录模式
-        default: new
-        options:
-          - value: current
-            label: 在当前页面（已登录）
-          - value: new
-            label: 全新页面（重新导航）
-      - id: regions
-        type: checkbox
-        label: 地区
-        hint: 不选默认抓取全部可用地区
-        options:
-          - value: 全球
-            label: 全球
-          - value: 美国
-            label: 美国
-          - value: 欧区
-            label: 欧区
-    trigger:
-      type: manual
-    output:
-      - type: excel
-        filename: "{shop_name}_售后数据_{region_scope}_{timestamp}.xlsx"
-
-  - id: evaluate_list
-    name: 后台-商品评价
-    description: 抓取 Temu 后台「商品评价」列表数据，支持地区切换、评价时间快捷切换与自定义时间范围，并自动全量翻页
-    script: evaluate-list.js
-    entry_url: https://agentseller.temu.com/main/evaluate/evaluate-list
+  - id: page_snapshot
+    name: 页面快照（脱敏示例）
+    description: 读取当前页面可见表格或列表文本，导出为 Excel。免费版不包含完整业务自动化脚本。
+    script: page-snapshot.js
     params:
       - id: mode
         type: radio
@@ -96,106 +26,28 @@ tasks:
             label: 使用当前标签页
           - value: new
             label: 新开标签页
-      - id: regions
-        type: checkbox
-        label: 地区
-        hint: 不选默认抓取全部可用地区
-        options:
-          - value: 全球
-            label: 全球
-          - value: 美国
-            label: 美国
-          - value: 欧区
-            label: 欧区
-      - id: review_time_range
-        type: select
-        label: 评价时间
-        default: ""
-        options:
-          - value: ""
-            label: 当前页面
-          - value: 近30天
-            label: 近 30 天
-          - value: 近60天
-            label: 近 60 天
-          - value: 近90天
-            label: 近 90 天
-          - value: 自定义
-            label: 自定义
-        hint: 选择「自定义」后将显示日期范围输入框；留在"当前页面"则不修改现有筛选
-      - id: custom_review_time_range
-        type: date_range
-        label: 自定义评价时间
-        hint: 仅在「评价时间」选择"自定义"时生效
-        visible_when:
-          field: review_time_range
-          equals: 自定义
-    trigger:
-      type: manual
-    output:
-      - type: excel
-        filename: "{shop_name}_商品评价_{time_scope}_{date_range}_{timestamp}.xlsx"
-        columns:
-          - 地区
-          - 评价时间范围
-          - 列表页码
-          - 抓取时间
-          - 列表行号
-          - 商品名称
-          - 商品类目
-          - SPU
-          - SKC
-          - SKU属性
-          - SKU
-          - 评价星级
-          - 评价星级文本
-          - 评价内容
-          - 合身情况
-          - 不合身原因
-          - 评价图片
-          - 商品图片
-          - 评价时间
-          - 审核状态
-          - 操作
-          - 原始行文本
-
-  - id: store_items
-    name: 站点商品
-    description: 抓取 Temu 店铺商品列表（商品名/图片/角标/价格/评分/评价数/链接），自动加载全量
-    script: store-items.js
-    entry_url: https://www.temu.com
-    skip_auth: true
-    params:
-      - id: mode
-        type: radio
-        label: 打开方式
-        default: new
-        options:
-          - value: new
-            label: 全新页面（推荐）
-          - value: current
-            label: 在当前页面
-      - id: shop_url
+      - id: keyword
         type: text
-        label: 店铺链接
-        placeholder: "例: https://www.temu.com/mall.html?mall_id=634418214560482"
-        hint: 请填写 Temu 店铺主页链接
-        required: true
+        label: 关键词过滤
+        placeholder: 可选，按页面文本过滤
+        required: false
+      - id: max_rows
+        type: number
+        label: 最大导出行数
+        default: 50
+        min: 1
+        max: 200
+        step: 1
     trigger:
       type: manual
     output:
       - type: excel
-        filename: "{shop_name}_站点商品_{timestamp}.xlsx"
+        filename: "temu_page_snapshot_{timestamp}.xlsx"
         columns:
-          - 商品链接
-          - 商品名称
-          - 商品图片
-          - 商品角标
-          - 价格
-          - 原价
-          - 价格备注
-          - 销量
-          - 评分
-          - 评价数
-          - 品牌/店铺标签
-          - goods_id
+          - Platform
+          - Task
+          - Index
+          - Page
+          - URL
+          - Text
+          - CapturedAt

@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('cs', {
   enableAdapter:   (id, enabled) => ipcRenderer.invoke('enable-adapter', id, enabled),
 
   getTasks:        () => ipcRenderer.invoke('get-tasks'),
+  probeTaskParams: (aid, tid, params, options) => ipcRenderer.invoke('probe-task-params', aid, tid, params, options),
   runTask:         (aid, tid, params, options) => ipcRenderer.invoke('run-task', aid, tid, params, options),
   pauseTask:       (aid, tid) => ipcRenderer.invoke('pause-task', aid, tid),
   resumeTask:      (aid, tid) => ipcRenderer.invoke('resume-task', aid, tid),
@@ -30,6 +31,13 @@ contextBridge.exposeInMainWorld('cs', {
   getSettings:     () => ipcRenderer.invoke('get-settings'),
   saveSettings:    (cfg) => ipcRenderer.invoke('save-settings', cfg),
   browseFile:      (opts) => ipcRenderer.invoke('browse-file', opts),
+  renderPdfPreview:(path) => ipcRenderer.invoke('render-pdf-preview', path),
+
+  getUpdateStatus: () => ipcRenderer.invoke('update:get-status'),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  downloadUpdate:  () => ipcRenderer.invoke('update:download'),
+  installUpdate:   () => ipcRenderer.invoke('update:install'),
+  setUpdateInstallDeferral: (active) => ipcRenderer.invoke('update:set-install-deferral', !!active),
 
   statFile:        (path) => ipcRenderer.invoke('stat-file', path),
   revealFile:      (path) => ipcRenderer.invoke('reveal-file', path),
@@ -40,6 +48,12 @@ contextBridge.exposeInMainWorld('cs', {
 
   onLog:    (cb) => ipcRenderer.on('log', (_, msg) => cb(msg)),
   onStatus: (cb) => ipcRenderer.on('status', (_, data) => cb(data)),
+  onUpdateStatus: (cb) => {
+    const listener = (_, data) => cb(data)
+    ipcRenderer.on('update-status', listener)
+    return () => ipcRenderer.removeListener('update-status', listener)
+  },
   offLog:   ()   => ipcRenderer.removeAllListeners('log'),
   offStatus:()   => ipcRenderer.removeAllListeners('status'),
+  offUpdateStatus:() => ipcRenderer.removeAllListeners('update-status'),
 })
